@@ -25,10 +25,10 @@ pub fn Section.label(s: Section) -> str {
 
 pub fn Section.symbol(s: Section) -> str {
     match s {
-        .Overview => "internaldrive"
+        .Overview => "chart.pie"
         .Explorer => "folder"
         .Caches => "sparkles"
-        .Uninstaller => "trash"
+        .Uninstaller => "square.grid.2x2"
         .History => "clock.arrow.circlepath"
     }
 }
@@ -100,22 +100,14 @@ pub enum UpdateUi {
 pub enum TrashUiState {
     Idle
     Preparing
-    Confirming {
-        gen: u64
-        plan: Vec<PlannedItem>
-        safe_count: u64
-        safe_bytes: u64
-        review_count: u64
-        review_bytes: u64
-        skipped_running: Vec<str>
-    }
     Moving
+    Restoring
     ConfirmingUninstall { gen: u64, plan: UninstallPlan }
     InTrash(TrashReport)
     Freed { bytes: u64 }
 }
 
-pub struct CacheTrashRequest {
+pub struct TrashRequest {
     pub node: u32
     pub path: str
     pub name: str
@@ -124,6 +116,17 @@ pub struct CacheTrashRequest {
     pub reason: str
     pub scan_dev: u64 = 0
     pub scan_ino: u64 = 0
+    pub scope: DeleteScope = .CacheCleanup
+}
+
+/// Qué se puede hacer con un elemento del árbol.
+pub enum Pick {
+    /// Se puede marcar para moverlo a la Papelera.
+    Free
+    /// Se abre para elegir dentro, pero no se mueve entero.
+    OpenOnly
+    /// No se mueve desde aquí, con el motivo que ve la persona.
+    Locked(str)
 }
 
 pub enum Job {
@@ -133,8 +136,9 @@ pub enum Job {
     OpenFdaSettings
     OpenTrash
     Reveal(str)
-    PrepareCacheTrash { gen: u64, items: Vec<CacheTrashRequest> }
-    ExecuteCacheTrash { gen: u64, plan: Vec<PlannedItem> }
+    PrepareTrash { gen: u64, items: Vec<TrashRequest> }
+    ExecuteTrash { gen: u64, plan: Vec<PlannedItem>, skipped_running: Vec<str> }
+    RestoreTrash { gen: u64, moved: Vec<MovedRecord> }
     CheckTrashEmptied { moved: Vec<MovedRecord> }
     LoadInstalledApps
     PrepareUninstall { gen: u64, app: InstalledApp, mode: UninstallMode }
@@ -169,12 +173,9 @@ pub enum Done {
     PlanPrepared {
         gen: u64
         plan: Vec<PlannedItem>
-        safe_count: u64
-        safe_bytes: u64
-        review_count: u64
-        review_bytes: u64
         skipped_running: Vec<str>
     }
+    TrashRestored { gen: u64, result: RestoreReport, volume: VolumeStats }
     TrashCompleted { gen: u64, report: TrashReport, volume: VolumeStats }
     TrashEmptiedCheck { remaining: u64, unknown: u64, freed_bytes: u64, volume: VolumeStats }
     InstalledAppsLoaded(Vec<InstalledApp>)
@@ -205,18 +206,22 @@ pub enum Msg {
     // Explorador
     SetExplorerTab(u64)
     OpenFolder(u32)
-    GoToFolderFromOverview(u32)
+    OpenCategory(DiskCategory)
+    OpenLargeFiles
+    ExplorerBack
+    /// Lleva a Desinstalar con la app de ese nodo elegida.
+    UninstallNode(u32)
     SetLargeFilter(LargeFileFilter)
     ShowMoreExplorer
-    // Limpieza de cachés
+    // Selección y limpieza
     QuickCleanSafe
-    ToggleCacheItem(u32)
+    ToggleItem(u32)
     SelectAllSafeCaches
-    ClearCacheSelection
-    OpenConfirmTrash
-    CloseConfirmTrash
+    ClearSelection
+    MoveSelection
+    UndoTrash
+    ToggleTrashDetails
     ToggleConfirmDetails
-    ConfirmMoveToTrash
     DismissTrashBanner
     // Desinstalador
     RefreshApps
@@ -339,12 +344,21 @@ pub struct AppState {
     pub show_tech_details: bool = false
     // Explorador
     pub explorer_tab: ExplorerTab = .Folders
+    /// Categoría abierta; con `explorer_node == 0` se ven sus elementos de primer nivel.
+    pub explorer_category: Option<DiskCategory> = .None
     pub explorer_node: u32 = 0
     pub large_filter: LargeFileFilter = .All
     pub explorer_limit: u64 = 60
-    // Cachés
-    pub selected_caches: std.Set<u32> = std.Set.new()
+    /// Lo marcado para mover, sea caché o archivo propio: se conserva al cambiar de sección.
+    pub selection: std.Set<u32> = std.Set.new()
     pub trash_ui: TrashUiState = .Idle
+    /// Copia de lo último que se movió, para poder deshacerlo sin volver a analizar.
+    pub last_moved: Vec<RemovedTree> = []
+    pub restoring: Vec<MovedRecord> = []
+    pub trash_opened: bool = false
+    pub show_trash_details: bool = false
+    /// Los archivos más pesados que se pueden borrar (Resumen).
+    pub heavy_files: Vec<u32> = []
     pub show_confirm_details: bool = false
     // Desinstalador
     pub installed_apps: Vec<InstalledApp> = []
@@ -386,6 +400,135 @@ pub struct AppState {
 pub fn AppState.recompute_breakdown(mut s: AppState) {
     s.breakdown = compute_breakdown_with_running(s.disk, s.home, s.running_apps)
     s.name_caches()
+    s.heavy_files = []
+    for node in s.disk.large_files_filtered(HEAVY_FILE_MIN, 300, .All) {
+        if s.pick(node) is .Free { s.heavy_files.push(node) }
+        if s.heavy_files.len() >= HEAVY_FILES_SHOWN { break }
+    }
+}
+
+priv const APP_NOT_LISTED: str = "Esa app no se puede quitar desde aquí: es de macOS, es MacSweep o ya no está."
+priv const HEAVY_FILE_MIN: u64 = 100_000_000
+priv const HEAVY_FILES_SHOWN: u64 = 5
+
+priv fn AppState.cache_candidate(s: AppState, node: u32) -> Option<CacheCandidate> {
+    for c in s.breakdown.cache_candidates {
+        if c.node == node { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// Única regla de la interfaz sobre qué se puede marcar. Justo antes de mover, `safety` lo vuelve a comprobar.
+pub fn AppState.pick(s: AppState, node: u32) -> Pick {
+    if !s.scan_done || node == 0 || node.to_u64() >= s.disk.nodes.len() || !s.disk.nodes[node.to_u64()].seen { return .OpenOnly }
+    if s.disk.cancelled { return .Locked("El análisis quedó a medias: repítelo para poder borrar.") }
+    if s.cache_candidate(node) is .Some(_) { return .Free }
+    let path = s.disk.usual_path_of(node)
+    if is_open_only_folder(path, s.home) { return .OpenOnly }
+    let why = user_file_block(path, s.home)
+    if why != "" { return .Locked(why) }
+    if s.disk.nodes[node.to_u64()].incomplete { return .Locked("No hemos podido ver todo lo que contiene.") }
+    if s.build.path != "" && paths_overlap(path, s.build.path) { return .Locked("Contiene esta copia de MacSweep.") }
+    .Free
+}
+
+/// ¿Está marcado el elemento, o alguna carpeta que lo contiene?
+pub fn AppState.is_covered(s: AppState, node: u32) -> bool {
+    let at = node
+    while at != 0 {
+        if s.selection.contains(at) { return true }
+        at = s.disk.parent(at)
+    }
+    false
+}
+
+priv fn AppState.is_inside(s: AppState, node: u32, folder: u32) -> bool {
+    let at = node
+    while at != 0 {
+        at = s.disk.parent(at)
+        if at == folder { return true }
+    }
+    false
+}
+
+/// Marca `node`. Lo que ya estuviera marcado dentro deja de contar aparte.
+priv fn AppState.select(mut s: AppState, node: u32) {
+    if s.is_covered(node) || !(s.pick(node) is .Free) { return }
+    let kept: std.Set<u32> = std.Set.new()
+    for n in s.selected_nodes() {
+        if !s.is_inside(n, node) { let _ = kept.insert(n) }
+    }
+    let _ = kept.insert(node)
+    s.selection = move kept
+}
+
+pub fn AppState.selected_nodes(s: AppState) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in s.selection.items_view() { out.push(n) }
+    out
+}
+
+/// Categoría y primer nivel del que cuelga `node`.
+pub fn AppState.part_of(s: AppState, node: u32) -> Option<CategoryPart> {
+    let at = node
+    while at != 0 {
+        for p in s.breakdown.parts {
+            if p.node == at { return .Some(p) }
+        }
+        at = s.disk.parent(at)
+    }
+    .None
+}
+
+/// Elementos de primer nivel de una categoría, de mayor a menor.
+pub fn AppState.category_nodes(s: AppState, c: DiskCategory) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in s.breakdown.parts {
+        if p.category == c && s.disk.nodes[p.node.to_u64()].seen { out.push(p.node) }
+    }
+    let nodes: view Vec<Node> = s.disk.nodes
+    out.sort_by { (a: u32, b: u32) -> Ordering => nodes[b.to_u64()].bytes.cmp(nodes[a.to_u64()].bytes) }
+    out
+}
+
+/// Con una sola carpeta (p. ej. Aplicaciones), la categoría se abre directamente por dentro.
+priv fn AppState.only_folder(s: AppState, c: DiskCategory) -> Option<u32> {
+    let nodes = s.category_nodes(c)
+    if nodes.len() == 1 && s.disk.is_dir(nodes[0]) { .Some(nodes[0]) } else { .None }
+}
+
+priv fn AppState.open_node(mut s: AppState, node: u32) {
+    if node.to_u64() >= s.disk.nodes.len() || !s.disk.nodes[node.to_u64()].seen || !s.disk.is_dir(node) { return }
+    s.explorer_node = node
+    s.explorer_category = if s.part_of(node) is .Some(p) { .Some(p.category) } else { .None }
+    s.explorer_limit = 60
+}
+
+priv fn AppState.explorer_up(mut s: AppState) {
+    s.explorer_limit = 60
+    let node = s.explorer_node
+    if node == 0 {
+        s.explorer_category = .None
+        return
+    }
+    let .Some(part) = s.part_of(node) else {
+        s.explorer_node = 0
+        s.explorer_category = .None
+        return
+    }
+    if part.node != node {
+        s.explorer_node = s.disk.parent(node)
+        return
+    }
+    s.explorer_node = 0
+    if s.only_folder(part.category) is .Some(_) { s.explorer_category = .None }
+}
+
+/// Hay algo reciente que «Deshacer» puede devolver. Sin acceso total no se puede leer la Papelera.
+pub fn AppState.can_undo(s: AppState) -> bool {
+    if !s.has_fda { return false }
+    if s.trash_ui is .InTrash(report) { return report.app_name == "" && !report.moved.is_empty() }
+    false
 }
 
 priv fn AppState.name_caches(mut s: AppState) {
@@ -419,7 +562,7 @@ pub fn AppState.new(home_raw: str, theme: ui.tokens.Theme, has_fda: bool, volume
 }
 
 pub fn AppState.is_moving_trash(s: AppState) -> bool {
-    s.trash_ui is .Moving || s.trash_ui is .Preparing
+    s.trash_ui is .Moving || s.trash_ui is .Preparing || s.trash_ui is .Restoring
 }
 
 pub fn AppState.trigger_scan(mut s: AppState) {
@@ -437,8 +580,11 @@ pub fn AppState.trigger_scan(mut s: AppState) {
     s.disk = Disk.new(real_root("/"), 0)
     s.breakdown = SpaceBreakdown {}
     s.explorer_node = 0
+    s.explorer_category = .None
     s.explorer_limit = 60
-    s.selected_caches = std.Set.new()
+    s.selection = std.Set.new()
+    s.heavy_files = []
+    s.last_moved = []
     s.trash_ui = .Idle
     s.pending_jobs.push(.StartScan {
         gen
@@ -448,16 +594,26 @@ pub fn AppState.trigger_scan(mut s: AppState) {
     })
 }
 
-pub fn AppState.selected_cache_summary(s: AppState) -> (u64, u64) {
-    let count: u64 = 0
-    let bytes: u64 = 0
-    for c in s.breakdown.cache_candidates {
-        if s.selected_caches.contains(c.node) {
-            count += 1
-            bytes += c.bytes
-        }
+/// Rehace las cuentas tras mover o devolver algo. Si el explorador apuntaba a una carpeta
+/// que ya no está, sube al primer ancestro vivo.
+priv fn AppState.after_tree_change(mut s: AppState) {
+    s.account.scanned_total = s.disk.bytes(0) + s.disk.moved_to_trash_bytes
+    s.recompute_breakdown()
+    for n in s.selected_nodes() {
+        if !s.disk.nodes[n.to_u64()].seen { let _ = s.selection.remove(n) }
     }
-    (count, bytes)
+    while s.explorer_node != 0 && (s.explorer_node.to_u64() >= s.disk.nodes.len() || !s.disk.nodes[s.explorer_node.to_u64()].seen) {
+        s.explorer_node = s.disk.parent(s.explorer_node)
+    }
+    if s.explorer_node != 0 && s.part_of(s.explorer_node) is .None { s.explorer_node = 0 }
+}
+
+/// Cuántos elementos hay marcados y cuánto suman.
+pub fn AppState.selection_summary(s: AppState) -> (u64, u64) {
+    let bytes: u64 = 0
+    let nodes = s.selected_nodes()
+    for n in nodes { bytes += s.disk.bytes(n) }
+    (nodes.len(), bytes)
 }
 
 pub fn AppState.apply_done(mut s: AppState, move done: Done) {
@@ -508,46 +664,81 @@ pub fn AppState.apply_done(mut s: AppState, move done: Done) {
             s.recompute_breakdown()
             s.refresh_app_sizes()
             if cancelled {
-                s.notice = "Análisis cancelado: ejecuta un análisis completo antes de limpiar cachés."
+                s.notice = "Análisis cancelado: repítelo completo para poder borrar."
             } else {
                 s.notice = ""
             }
         }
-        .PlanPrepared { gen, plan, safe_count, safe_bytes, review_count, review_bytes, skipped_running } => {
+        .PlanPrepared { gen, plan, skipped_running } => {
             if gen != s.scan_gen || !(s.trash_ui is .Preparing) { return }
             if plan.is_empty() {
                 s.trash_ui = .Idle
                 if !skipped_running.is_empty() {
-                    s.notice = "Todos los elementos seleccionados pertenecen a apps abiertas ahora mismo. Ciérralas primero."
+                    s.notice = "Lo que has marcado es de apps que están abiertas. Ciérralas y vuelve a intentarlo."
                 } else {
-                    s.notice = "Ningún elemento seleccionado sigue disponible para mover. Reescanea."
+                    s.notice = "Lo que has marcado ha cambiado desde el análisis. Vuelve a analizar."
                 }
                 return
             }
-            s.show_confirm_details = false
-            s.trash_ui = .Confirming { gen, plan, safe_count, safe_bytes, review_count, review_bytes, skipped_running }
+            s.trash_ui = .Moving
+            s.pending_jobs.push(.ExecuteTrash { gen, plan, skipped_running })
+        }
+        .TrashRestored { gen, result, volume } => {
+            s.account.stats = volume
+            if gen == s.scan_gen {
+                for rec in result.restored {
+                    for tree in s.last_moved {
+                        if tree.node == rec.node { let _ = s.disk.put_back(tree, s.home) }
+                    }
+                }
+                s.after_tree_change()
+            }
+            if s.section == .History { s.load_history() }
+            if result.failures.is_empty() {
+                s.trash_ui = .Idle
+                s.notice = if result.restored.len() == 1 { "Listo: ha vuelto a su sitio." } else { "Listo: los ${result.restored.len()} elementos han vuelto a su sitio." }
+            } else {
+                // Lo que no se pudo devolver sigue en la Papelera, con su motivo.
+                let left = TrashReport { failed_count: result.failures.len(), failures: result.failures.clone(), undo_failed: true }
+                if std.mem.replace(mut s.trash_ui, .Idle) is .Restoring {
+                    for rec in s.restoring {
+                        let back = for ok in result.restored { if ok.source_path == rec.source_path { break true } } else { false }
+                        if !back {
+                            left.moved.push(rec.clone())
+                            left.moved_count += 1
+                            left.moved_bytes += rec.bytes
+                        }
+                    }
+                }
+                s.trash_ui = .InTrash(move left)
+            }
+            s.restoring = []
+            if s.pending_rescan || gen != s.scan_gen {
+                s.pending_rescan = false
+                s.trigger_scan()
+            }
         }
         .TrashCompleted { gen, report, volume } => {
             s.account.stats = volume
             let uninstall = report.app_name != ""
+            s.last_moved = []
+            s.trash_opened = false
+            s.show_trash_details = false
             if gen == s.scan_gen {
+                if !uninstall { s.selection = std.Set.new() }
                 for moved in report.moved {
                     let node = if moved.node != NONE { moved.node }
                         else if uninstall { s.disk.find_by_usual_path(moved.source_path) ?? NONE }
                         else { NONE }
                     if node != NONE && node != 0 {
+                        if !uninstall { s.last_moved.push(s.disk.snapshot(node)) }
                         let _ = s.disk.move_to_trash(node, s.home)
-                        let _ = s.selected_caches.remove(node)
+                        let _ = s.selection.remove(node)
                     } else if node == NONE && moved.source_path != report.app_path {
                         let _ = s.disk.move_loose_to_trash(moved.source_path, moved.bytes, s.home)
                     }
                 }
-                // Si el explorador apuntaba a una carpeta movida, subir al primer ancestro vivo.
-                while s.explorer_node != 0 && (s.explorer_node.to_u64() >= s.disk.nodes.len() || !s.disk.nodes[s.explorer_node.to_u64()].seen) {
-                    s.explorer_node = s.disk.parent(s.explorer_node)
-                }
-                s.account.scanned_total = s.disk.bytes(0) + s.disk.moved_to_trash_bytes
-                s.recompute_breakdown()
+                s.after_tree_change()
             }
             if s.section == .History { s.load_history() }
             if uninstall {
@@ -581,6 +772,9 @@ pub fn AppState.apply_done(mut s: AppState, move done: Done) {
             } else if freed_bytes > 0 {
                 s.freed_from_uninstall = s.shows_uninstall_result()
                 s.trash_ui = .Freed { bytes: freed_bytes }
+                s.last_moved = []
+                s.disk.drop_from_trash(freed_bytes, s.home)
+                s.after_tree_change()
                 s.notice = if unknown > 0 { "No sabemos dónde quedaron $unknown elemento(s): no se cuentan como liberados." } else { "" }
             } else {
                 s.notice = "No podemos comprobar dónde quedaron $unknown elemento(s), así que no se cuentan como liberados. Revisa la Papelera en Finder."
@@ -594,6 +788,7 @@ pub fn AppState.apply_done(mut s: AppState, move done: Done) {
             sort_apps(mut s.installed_apps)
             s.refresh_app_sizes()
             if s.selected_app() is .None {
+                if s.selected_app_path != "" { s.notice = APP_NOT_LISTED.clone() }
                 s.selected_app_path = if s.installed_apps.is_empty() { "" } else { s.installed_apps[0].path.clone() }
             }
         }
@@ -716,6 +911,7 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
             s.trigger_scan()
         }
         .OpenTrash => {
+            s.trash_opened = true
             s.pending_jobs.push(.OpenTrash)
         }
         .CheckTrashEmptied => {
@@ -738,18 +934,41 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
             s.explorer_tab = if ix == 1 { ExplorerTab.LargeFiles } else { ExplorerTab.Folders }
             s.explorer_limit = 60
         }
-        .OpenFolder(node) => {
-            if node.to_u64() < s.disk.nodes.len() && s.disk.nodes[node.to_u64()].seen && s.disk.is_dir(node) {
-                s.explorer_node = node
-                s.explorer_limit = 60
+        .OpenFolder(node) => s.open_node(node)
+        .OpenCategory(c) => {
+            if c == .Trash {
+                s.section = .History
+                s.load_history()
+                return
             }
-        }
-        .GoToFolderFromOverview(node) => {
             s.section = .Explorer
             s.explorer_tab = .Folders
-            if node.to_u64() < s.disk.nodes.len() && s.disk.nodes[node.to_u64()].seen && s.disk.is_dir(node) {
-                s.explorer_node = node
-                s.explorer_limit = 60
+            s.explorer_category = .Some(c)
+            s.explorer_node = s.only_folder(c) ?? 0
+            s.explorer_limit = 60
+        }
+        .OpenLargeFiles => {
+            s.section = .Explorer
+            s.explorer_tab = .LargeFiles
+            s.large_filter = .All
+            s.explorer_limit = 60
+        }
+        .ExplorerBack => s.explorer_up()
+        .UninstallNode(node) => {
+            if node.to_u64() >= s.disk.nodes.len() || !s.disk.nodes[node.to_u64()].seen { return }
+            let path = s.disk.usual_path_of(node)
+            let listed = for a in s.installed_apps { if a.path == path { break true } } else { false }
+            if !s.installed_apps.is_empty() && !listed {
+                s.notice = APP_NOT_LISTED.clone()
+                return
+            }
+            s.selected_app_path = path
+            s.uninstall_mode = .DeleteAll
+            s.section = .Uninstaller
+            if s.shows_uninstall_result() { s.trash_ui = .Idle }
+            if s.installed_apps.is_empty() && !s.loading_apps {
+                s.loading_apps = true
+                s.pending_jobs.push(.LoadInstalledApps)
             }
         }
         .SetLargeFilter(f) => {
@@ -764,63 +983,57 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
             s.section = .Caches
             s.select_all_safe()
         }
-        .ToggleCacheItem(node) => {
+        .ToggleItem(node) => {
             if s.is_moving_trash() { return }
-            if s.selected_caches.contains(node) {
-                let _ = s.selected_caches.remove(node)
-            } else {
-                let _ = s.selected_caches.insert(node)
-            }
+            if !s.selection.remove(node) { s.select(node) }
         }
         .SelectAllSafeCaches => {
             if s.is_moving_trash() { return }
             s.select_all_safe()
         }
-        .ClearCacheSelection => {
+        .ClearSelection => {
             if s.is_moving_trash() { return }
-            s.selected_caches = std.Set.new()
+            s.selection = std.Set.new()
         }
-        .OpenConfirmTrash => {
+        .MoveSelection => {
             if s.is_moving_trash() || s.disk.cancelled { return }
-            let reqs: Vec<CacheTrashRequest> = []
-            for c in s.breakdown.cache_candidates {
-                if s.selected_caches.contains(c.node) {
-                    let grp = match c.tier { .Safe => "Segura", .Review => "Revisar" }
-                    let id = s.disk.dir_ids.get(c.node) ?? EntryId {}
-                    reqs.push(CacheTrashRequest {
-                        node: c.node
-                        path: c.path.clone()
-                        name: s.disk.name(c.node)
-                        bytes: c.bytes
-                        group: grp
-                        reason: c.title.clone()
-                        scan_dev: id.device
-                        scan_ino: id.ino
-                    })
+            let reqs: Vec<TrashRequest> = []
+            for node in s.selected_nodes() {
+                if !(s.pick(node) is .Free) { continue }
+                let id = s.disk.dir_ids.get(node) ?? EntryId {}
+                let req = TrashRequest {
+                    node
+                    path: s.disk.usual_path_of(node)
+                    name: s.disk.name(node)
+                    bytes: s.disk.bytes(node)
+                    group: "Archivo"
+                    reason: s.disk.name(node)
+                    scan_dev: id.device
+                    scan_ino: id.ino
+                    scope: .UserFiles
                 }
+                if s.cache_candidate(node) is .Some(c) {
+                    req.group = match c.tier { .Safe => "Segura", .Review => "Revisar" }
+                    req.reason = c.title.clone()
+                    req.scope = .CacheCleanup
+                }
+                reqs.push(move req)
             }
             if reqs.is_empty() { return }
             s.trash_ui = .Preparing
-            s.pending_jobs.push(.PrepareCacheTrash { gen: s.scan_gen, items: move reqs })
+            s.pending_jobs.push(.PrepareTrash { gen: s.scan_gen, items: move reqs })
         }
-        .CloseConfirmTrash => {
-            if s.trash_ui is .Confirming { .. } { s.trash_ui = .Idle }
+        .UndoTrash => {
+            if !s.can_undo() { return }
+            if std.mem.replace(mut s.trash_ui, .Restoring) is .InTrash(report) {
+                s.notice = ""
+                s.restoring = report.moved.clone()
+                s.pending_jobs.push(.RestoreTrash { gen: s.scan_gen, moved: report.moved.clone() })
+            }
         }
+        .ToggleTrashDetails => s.show_trash_details = !s.show_trash_details
         .ToggleConfirmDetails => {
             s.show_confirm_details = !s.show_confirm_details
-        }
-        .ConfirmMoveToTrash => {
-            let taken = std.mem.replace(mut s.trash_ui, .Idle)
-            match move taken {
-                .Confirming { gen, plan, .. } => {
-                    if gen != s.scan_gen || plan.is_empty() { return }
-                    s.trash_ui = .Moving
-                    s.pending_jobs.push(.ExecuteCacheTrash { gen, plan })
-                }
-                other => {
-                    s.trash_ui = move other
-                }
-            }
         }
         .DismissTrashBanner => {
             s.trash_ui = .Idle
@@ -963,7 +1176,7 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
 /// Por qué no se puede instalar ahora mismo; "" si se puede.
 pub fn AppState.update_block(s: AppState) -> str {
     if s.scanning { return "Espera a que termine el análisis para actualizar." }
-    if s.is_moving_trash() || s.trash_ui is .Confirming { .. } || s.trash_ui is .ConfirmingUninstall { .. } {
+    if s.is_moving_trash() || s.trash_ui is .ConfirmingUninstall { .. } {
         return "Termina primero la limpieza o desinstalación en curso."
     }
     if s.closing_app != "" { return "Espera a que termine de cerrarse la otra app." }
@@ -991,10 +1204,7 @@ priv fn AppState.close_updates(mut s: AppState) {
 }
 
 priv fn AppState.select_all_safe(mut s: AppState) {
-    s.selected_caches = std.Set.new()
     for c in s.breakdown.cache_candidates {
-        if c.tier == .Safe {
-            let _ = s.selected_caches.insert(c.node)
-        }
+        if c.tier == .Safe { s.select(c.node) }
     }
 }

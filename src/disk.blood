@@ -228,6 +228,69 @@ pub fn Disk.move_to_trash(mut d: Disk, node: u32, home: str) -> u64 {
     bytes
 }
 
+/// Copia de un nodo y todo lo que cuelga de él, para poder deshacer su retirada.
+pub struct RemovedTree {
+    pub node: u32
+    pub nodes: Vec<(u32, Node)> = []
+}
+
+/// Se toma justo antes de `move_to_trash`.
+pub fn Disk.snapshot(d: Disk, node: u32) -> RemovedTree {
+    let out = RemovedTree { node }
+    let stack: Vec<u32> = [node]
+    while !stack.is_empty() {
+        let cur = try { stack.pop()? } catch { NotFound {} => break }
+        if cur.to_u64() >= d.nodes.len() || !d.nodes[cur.to_u64()].seen { continue }
+        out.nodes.push((cur, d.nodes[cur.to_u64()]))
+        let k = d.nodes[cur.to_u64()].first
+        while k != NONE {
+            stack.push(k)
+            k = d.nodes[k.to_u64()].next
+        }
+    }
+    out
+}
+
+/// Inverso exacto de `move_to_trash`: vuelve a colgar el árbol y descuenta sus bytes de la Papelera.
+pub fn Disk.put_back(mut d: Disk, tree: RemovedTree, home: str) -> bool {
+    if tree.nodes.is_empty() || tree.node == 0 { return false }
+    let i = tree.node.to_u64()
+    let p = tree.nodes[0].1.parent.to_u64()
+    if d.nodes[i].seen || !d.nodes[p].seen { return false }
+    for (id, n) in tree.nodes { d.nodes[id.to_u64()] = n }
+    d.nodes[i].next = d.nodes[p].first
+    d.nodes[p].first = tree.node
+    let bytes = d.nodes[i].bytes
+    let files = if d.nodes[i].dir { d.nodes[i].files } else { 1u32 }
+    d.files += files.to_u64()
+    let at = p
+    loop {
+        d.nodes[at].files += files
+        d.nodes[at].bytes += bytes
+        if at == 0 { break }
+        at = d.nodes[at].parent.to_u64()
+        continue()
+    }
+    d.drop_from_trash(bytes, home)
+    true
+}
+
+/// Descuenta de la Papelera lo que ya no está en ella.
+pub fn Disk.drop_from_trash(mut d: Disk, bytes: u64, home: str) {
+    let loose = std.num.min(bytes, d.moved_to_trash_bytes)
+    d.moved_to_trash_bytes -= loose
+    if home == "" || loose == bytes { return }
+    let .Some(trash) = d.find_by_usual_path("$home/.Trash") else { return }
+    let less = std.num.min(bytes - loose, d.bytes(trash))
+    let at = trash.to_u64()
+    loop {
+        d.nodes[at].bytes = d.nodes[at].bytes.saturating_sub(less)
+        if at == 0 { break }
+        at = d.nodes[at].parent.to_u64()
+        continue()
+    }
+}
+
 /// Un archivo pequeño movido no tiene nodo propio: va sumado a los «sueltos» de su carpeta.
 /// Se traspasa a la Papelera como mucho lo que esos sueltos suman, así nunca se cuenta dos veces.
 pub fn Disk.move_loose_to_trash(mut d: Disk, path: str, bytes: u64, home: str) -> u64 {

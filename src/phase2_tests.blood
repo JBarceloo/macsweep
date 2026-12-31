@@ -131,7 +131,7 @@ test "flujo completo de 3 estados (Seleccionado -> En Papelera -> Liberado) y bl
 
     // 1. Seleccionar seguras y preparar plan inmutable
     st.handle_msg(.QuickCleanSafe)
-    st.handle_msg(.OpenConfirmTrash)
+    st.handle_msg(.MoveSelection)
     assert st.trash_ui is .Preparing
     assert st.pending_jobs.len() == 1
 
@@ -140,13 +140,11 @@ test "flujo completo de 3 estados (Seleccionado -> En Papelera -> Liberado) y bl
         node: spot, path: "/Users/ana/Library/Caches/com.spotify.client", is_dir: true,
         bytes: 90_000_000, dev: 1, ino: 42, group: "Segura", reason: "Caché de Spotify"
     }]
-    st.apply_done(.PlanPrepared { gen, plan, safe_count: 1, safe_bytes: 90_000_000, review_count: 0, review_bytes: 0, skipped_running: [] })
-    assert st.trash_ui is .Confirming { .. }
-
-    // 2. Confirmar movimiento y verificar que Reescanear queda bloqueado en Moving
+    // 2. Con el plan listo se mueve sin preguntar (se puede deshacer); Reescanear queda bloqueado.
     let _ = std.mem.replace(mut st.pending_jobs, [])
-    st.handle_msg(.ConfirmMoveToTrash)
+    st.apply_done(.PlanPrepared { gen, plan, skipped_running: [] })
     assert st.trash_ui is .Moving
+    assert st.pending_jobs.len() == 1 && st.pending_jobs[0] is .ExecuteTrash { .. }
     st.handle_msg(.StartFullScan)
     assert !st.scanning
 
@@ -164,4 +162,5 @@ test "flujo completo de 3 estados (Seleccionado -> En Papelera -> Liberado) y bl
     // 4. Usuario vacía la Papelera -> Liberado
     st.apply_done(.TrashEmptiedCheck { remaining: 0, unknown: 0, freed_bytes: 90_000_000, volume: st.account.stats })
     assert st.trash_ui is .Freed { bytes: 90_000_000 }
+    assert st.disk.bytes(trash) == 10_000_000
 }

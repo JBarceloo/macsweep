@@ -17,6 +17,8 @@ pub struct LogLine {
 pub enum HistoryState {
     InTrash
     Gone
+    /// Volvió a su carpeta con «Deshacer».
+    Restored
     Unknown
 }
 
@@ -34,12 +36,19 @@ pub fn parse_history(text: str) -> Vec<HistoryItem> {
     let lines = text.lines()
     let out: Vec<HistoryItem> = []
     let n = lines.len()
+    // Se lee hacia atrás: una devolución aparece antes que el movimiento al que corresponde.
+    let returned: std.Set<str> = std.Set.new()
     for i in 0..n {
         let line = lines[n - 1 - i]
         if line.trim() == "" { continue }
         let row = try { std.json.decode<LogLine>(line)? } catch { std.json.Bad { .. } => continue }
         if row.source == "" { continue }
-        out.push(HistoryItem { ts: row.ts, source_path: row.source.clone(), trash_path: row.trash.clone(), bytes: row.bytes })
+        if row.group == RESTORED_GROUP {
+            let _ = returned.insert(row.trash.clone())
+            continue
+        }
+        let state = if row.trash != "" && returned.remove(row.trash) { HistoryState.Restored } else { HistoryState.Unknown }
+        out.push(HistoryItem { ts: row.ts, source_path: row.source.clone(), trash_path: row.trash.clone(), bytes: row.bytes, state })
         if out.len() >= HISTORY_LIMIT { break }
     }
     out
@@ -62,7 +71,7 @@ pub fn load_history(home: str) -> Option<Vec<HistoryItem>> needs { std.sys.Fs, s
     let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
     let items = parse_history(std.text.from_utf8_lossy(raw.view_of()))
     for i in 0..items.len() {
-        items[i].state = history_state(items[i].trash_path)
+        if items[i].state != .Restored { items[i].state = history_state(items[i].trash_path) }
         items[i].when = format_date(items[i].ts)
     }
     .Some(move items)

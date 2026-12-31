@@ -226,9 +226,9 @@ priv fn after_keys(name: str, keys: Vec<ui.Input>) -> AppState needs { ui.Window
 
 test "en los dialogos Return nunca mueve nada por defecto y Escape cancela" {
     provide { ui.WindowHost, MacOs } {
-        for name in ["confirmar-todo", "limpieza-confirmar"] {
+        for name in ["confirmar-todo", "confirmar-conservar"] {
             let enter = after_keys(name, [.Key { key: .Enter }])
-            assert enter.trash_ui is .ConfirmingUninstall { .. } || enter.trash_ui is .Confirming { .. }
+            assert enter.trash_ui is .ConfirmingUninstall { .. }
             let first = after_keys(name, [.Key { key: .Tab }, .Key { key: .Enter }])
             assert !(first.trash_ui is .Moving)
             assert first.pending_jobs.len() == enter.pending_jobs.len()

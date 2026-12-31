@@ -56,6 +56,7 @@ pub shareable extern service MacOs {
         mut err_out: [u8],
         mut err_len: u64,
     ) -> i32 = "macsweep_trash_via_finder"
+    priv fn restore_item(from: [u8], to: [u8]) -> i32 = "macsweep_restore_item"
     priv fn reveal_path(path: [u8]) -> i32 = "macsweep_reveal_path"
     priv fn open_trash() -> i32 = "macsweep_open_trash"
     priv fn append_log_line(path: [u8], line: [u8]) -> i32 = "macsweep_append_log_line"
@@ -171,6 +172,13 @@ pub fn trash_item_via_finder(path: str) -> TrashOutcome needs { MacOs } {
     if code == 2 { return .AutomationDenied(msg) }
     if code == 3 { return .TimedOut(msg) }
     .Failed(msg)
+}
+
+/// Mueve `from` a `to` solo si `to` está libre. Devuelve 0 o el `errno`.
+pub fn restore_item_native(from: str, to: str) -> i32 needs { MacOs } {
+    let a: [u8] = std.bytes.of_str(from).view_of()
+    let b: [u8] = std.bytes.of_str(to).view_of()
+    MacOs.restore_item(a, b)
 }
 
 pub fn reveal_in_finder(path: str) -> bool needs { MacOs } {

@@ -9,6 +9,8 @@ namespace macsweep
 pub enum DeleteScope {
     CacheCleanup
     AppUninstall
+    /// Archivos y carpetas propios elegidos uno a uno en el Resumen o el Explorador.
+    UserFiles
 }
 
 pub struct PlannedItem {
@@ -21,6 +23,7 @@ pub struct PlannedItem {
     pub group: str
     pub reason: str
     pub use_finder: bool = false
+    pub scope: DeleteScope = .CacheCleanup
 }
 
 pub struct MovedRecord {
@@ -28,6 +31,9 @@ pub struct MovedRecord {
     pub source_path: str
     pub trash_path: str
     pub bytes: u64
+    /// Identidad del elemento: moverlo no la cambia, así que sirve para reconocerlo al deshacer.
+    pub dev: u64 = 0
+    pub ino: u64 = 0
 }
 
 pub struct TrashFailure {
@@ -43,6 +49,8 @@ pub struct TrashReport {
     pub moved: Vec<MovedRecord> = []
     pub failures: Vec<TrashFailure> = []
     pub log_warnings: Vec<str> = []
+    /// Lo que cuenta `failures` es una devolución fallida, no un movimiento.
+    pub undo_failed: bool = false
     /// Solo desinstalación: nombre y ruta de la app (vacíos en la limpieza de cachés).
     pub app_name: str = ""
     pub app_path: str = ""
@@ -187,6 +195,61 @@ priv fn is_valid_app_bundle_path(path: str, apps_root: str) -> bool {
     true
 }
 
+/// Carpetas que se abren para elegir dentro, pero no se mueven enteras.
+pub fn is_open_only_folder(path: str, home_raw: str) -> bool {
+    let home = normalize_home(home_raw)
+    if home == "" || !path.starts_with("$home/") { return false }
+    let rel = std.text.ascii_lower_str(path[home.len() + 1..path.len()].clone())
+    match rel {
+        "desktop" | "documents" | "downloads" | "pictures" | "movies" | "music" | "public" | "developer" |
+        "library/caches" | "library/logs" | "library/saved application state" => true
+        _ => !rel.contains("/") && (rel.starts_with("dropbox") || rel.starts_with("onedrive") || rel.starts_with("google drive"))
+    }
+}
+
+/// Paquetes que Finder enseña como un solo archivo: quitarles una pieza los estropea.
+pub fn is_package_name(lower: str) -> bool {
+    for ext in [
+        ".app", ".photoslibrary", ".musiclibrary", ".tvlibrary", ".imovielibrary", ".fcpbundle", ".aplibrary", ".logicx",
+        ".band", ".pages", ".numbers", ".key", ".rtfd", ".xcodeproj", ".xcworkspace", ".xcarchive", ".sparsebundle", ".bundle",
+        ".framework", ".pvm", ".utm", ".vmwarevm", ".lrdata", ".lrlibrary", ".cocatalog", ".scriv", ".dtbase2",
+    ] {
+        if lower.ends_with(ext) { return true }
+    }
+    lower == "photo booth library"
+}
+
+/// Por qué un elemento no se puede mover desde el Explorador, en palabras normales; "" si se puede.
+pub fn user_file_block(path: str, home_raw: str) -> str {
+    if has_invalid_path_shape(path) { return "Su nombre tiene caracteres que no podemos tratar con seguridad." }
+    let home = normalize_home(home_raw)
+    if path.starts_with("/Applications/") { return "Se quita desde Desinstalar." }
+    if home == "" || !path.starts_with("$home/") {
+        return if path.starts_with("/Users/") && path != home { "No es de tu cuenta." } else { "Lo gestiona macOS." }
+    }
+    let segs = std.text.ascii_lower_str(path[home.len() + 1..path.len()].clone()).split("/")
+    if segs[0] == ".trash" { return "Ya está en la Papelera." }
+    if segs[0] == "library" {
+        return match segs[std.num.min(segs.len() - 1, 1)] {
+            "mail" => "Bórralo desde la app Mail."
+            "messages" => "Bórralo desde la app Mensajes."
+            "mobile documents" | "cloudstorage" => "Está en la nube: quítalo desde Finder."
+            _ => if segs.len() > 2 && segs[2] == "mobilesync" { "Son copias de tu iPhone o iPad: bórralas desde Finder." } else { "Son datos de tus apps: se van al desinstalarlas." }
+        }
+    }
+    if segs[0] == "applications" { return "Se quita desde Desinstalar." }
+    let last = segs.len() - 1
+    for i in 0..segs.len() {
+        if segs[i].starts_with(".") { return "Es un archivo oculto que usan otros programas." }
+        if i < last && is_package_name(segs[i]) { return "Es una pieza interna de otro archivo." }
+    }
+    let name = segs[last]
+    if name.ends_with(".photoslibrary") || name == "photo booth library" { return "Bórralo desde la app Fotos." }
+    if name.ends_with(".musiclibrary") || name.ends_with(".tvlibrary") { return "Es la biblioteca de Música o TV." }
+    if is_protected_path(path, home) { return "Está protegido." }
+    ""
+}
+
 /// Lista blanca estricta de rutas permitidas según el ámbito de la operación.
 pub fn is_authorized_root(path: str, home_raw: str, scope: DeleteScope) -> bool {
     if is_protected_path(path, home_raw) { return false }
@@ -230,6 +293,7 @@ pub fn is_authorized_root(path: str, home_raw: str, scope: DeleteScope) -> bool 
             // Nada de `/Library`: requiere administrador y MacSweep nunca lo mueve.
             false
         }
+        .UserFiles => !is_open_only_folder(path, home) && user_file_block(path, home) == ""
     }
 }
 
@@ -399,6 +463,8 @@ priv fn record_outcome(mut report: TrashReport, item: PlannedItem, move outcome:
                 source_path: item.path.clone()
                 trash_path: dest.clone()
                 bytes: item.bytes
+                dev: item.dev
+                ino: item.ino
             })
             if !append_trash_log(home, TrashLogEntry {
                 timestamp_sec: now_sec
@@ -425,6 +491,63 @@ priv fn record_outcome(mut report: TrashReport, item: PlannedItem, move outcome:
     }
     report.failed_count += 1
     report.failures.push(TrashFailure { path: item.path.clone(), reason, needs_admin })
+}
+
+/// Une en `into` el resultado de otra tanda.
+pub fn TrashReport.absorb(mut into: TrashReport, move other: TrashReport) {
+    into.moved_count += other.moved_count
+    into.failed_count += other.failed_count
+    into.moved_bytes += other.moved_bytes
+    for m in other.moved { into.moved.push(m.clone()) }
+    for f in other.failures { into.failures.push(f.clone()) }
+    for w in other.log_warnings { into.log_warnings.push(w.clone()) }
+}
+
+/// Marca del historial para lo que volvió a su sitio.
+pub const RESTORED_GROUP: str = "Restaurado"
+
+pub struct RestoreReport {
+    pub restored: Vec<MovedRecord> = []
+    pub failures: Vec<TrashFailure> = []
+}
+
+/// «Deshacer»: devuelve cada elemento a su carpeta. Nunca pisa algo que ya esté allí y solo mueve
+/// lo mismo que MacSweep llevó a la Papelera (misma identidad en disco).
+pub fn restore_from_trash(moved: Vec<MovedRecord>, home_raw: str, now_sec: u64) -> RestoreReport needs { std.os.Libc, std.sys.Fs, MacOs } {
+    let home = normalize_home(home_raw)
+    let out = RestoreReport {}
+    for rec in moved {
+        let why = restore_one(rec, home)
+        if why != "" {
+            out.failures.push(TrashFailure { path: rec.source_path.clone(), reason: why })
+            continue
+        }
+        out.restored.push(rec.clone())
+        let _ = append_trash_log(home, TrashLogEntry {
+            timestamp_sec: now_sec
+            source_path: rec.source_path.clone()
+            trash_path: rec.trash_path.clone()
+            bytes: rec.bytes
+            group: RESTORED_GROUP.clone()
+        })
+    }
+    out
+}
+
+priv fn restore_one(rec: MovedRecord, home: str) -> str needs { std.os.Libc, MacOs } {
+    if home == "" || has_invalid_path_shape(rec.trash_path) || !rec.trash_path.starts_with("$home/.Trash/") {
+        return "No sabemos en qué parte de la Papelera quedó."
+    }
+    if has_invalid_path_shape(rec.source_path) || !rec.source_path.starts_with("$home/") { return "Su carpeta de origen no es tuya." }
+    let .Some((dev, ino, _)) = inspect_for_plan(rec.trash_path) else { return "Ya no está en la Papelera." }
+    if dev != rec.dev || ino != rec.ino { return "Lo que hay en la Papelera con ese nombre es otra cosa." }
+    if has_symlink_ancestor(rec.source_path, home) { return "Su carpeta de origen ya no existe." }
+    match restore_item_native(rec.trash_path, rec.source_path) {
+        0 => ""
+        17 => "Ya hay otro elemento con el mismo nombre en su carpeta."
+        1 | 13 => "macOS no dio permiso para sacarlo de la Papelera."
+        _ => "macOS no pudo devolverlo a su carpeta."
+    }
 }
 
 // ---------------------------------------------------------------------------

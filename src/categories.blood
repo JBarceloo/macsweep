@@ -37,10 +37,10 @@ pub fn DiskCategory.ix(c: DiskCategory) -> u64 {
 pub fn DiskCategory.label(c: DiskCategory) -> str {
     match c {
         .Apps => "Aplicaciones"
-        .Personal => "Archivos personales"
-        .AppData => "Datos y archivos de apps"
+        .Personal => "Tus archivos"
+        .AppData => "Datos de apps"
         .OtherUsers => "Otros usuarios"
-        .SystemTech => "Sistema y archivos técnicos"
+        .SystemTech => "Sistema"
         .Trash => "Papelera"
     }
 }
@@ -48,21 +48,19 @@ pub fn DiskCategory.label(c: DiskCategory) -> str {
 pub fn DiskCategory.description(c: DiskCategory) -> str {
     match c {
         .Apps => "Programas instalados en Aplicaciones."
-        .Personal => "Escritorio, Documentos, Descargas, Fotos, Vídeos, Música e iCloud Drive."
+        .Personal => "Escritorio, Documentos, Descargas, Fotos, Vídeos, iCloud Drive y tus demás carpetas."
         .AppData => "La carpeta Biblioteca: datos, ajustes y cachés de tus apps."
         .OtherUsers => "Carpetas de otras cuentas de usuario y archivos compartidos."
-        .SystemTech => "Archivos internos de macOS, herramientas de desarrollo y carpetas ocultas."
+        .SystemTech => "Archivos internos de macOS y carpetas ocultas de los programas."
         .Trash => "Elementos ya movidos a la Papelera que aún ocupan espacio hasta vaciarla."
     }
 }
 
-pub struct TopContributor {
-    pub node: u32
-    pub path: str
-    pub title: str
-    pub explanation: str
-    pub bytes: u64
+/// Carpeta o archivo que cae entero en una categoría: el primer nivel al abrirla.
+@derive(Copy)
+pub struct CategoryPart {
     pub category: DiskCategory
+    pub node: u32
 }
 
 @derive(Copy, Eq)
@@ -86,7 +84,7 @@ pub struct SpaceBreakdown {
     pub scanned_total: u64 = 0
     pub safe_caches_bytes: u64 = 0
     pub review_caches_bytes: u64 = 0
-    pub top_system_items: Vec<TopContributor> = []
+    pub parts: Vec<CategoryPart> = []
     pub cache_candidates: Vec<CacheCandidate> = []
 }
 
@@ -105,7 +103,6 @@ pub fn compute_breakdown_with_running(d: Disk, home_raw: str, running_apps: std.
     if d.moved_to_trash_bytes > 0 {
         out.totals[DiskCategory.Trash.ix()] += d.moved_to_trash_bytes
     }
-    out.top_system_items = collect_top_system_contributors(d, home, 10)
     out.cache_candidates = collect_cache_candidates_with_running(d, home, running_apps)
     for c in out.cache_candidates {
         match c.tier {
@@ -142,6 +139,7 @@ priv fn partition_node(d: Disk, node: u32, home: str, mut out: SpaceBreakdown) {
 
     let cat = classify_usual_path(p, home)
     out.totals[cat.ix()] += bytes
+    out.parts.push(CategoryPart { category: cat, node })
 }
 
 priv fn is_mixed_container(usual: str, home: str) -> bool {
@@ -155,13 +153,13 @@ pub fn classify_usual_path(usual: str, home: str) -> DiskCategory {
     if home != "" {
         if usual == "$home/.Trash" || usual.starts_with("$home/.Trash/") { return .Trash }
         if usual == "$home/Applications" || usual.starts_with("$home/Applications/") { return .Apps }
-        if is_personal_home_path(usual, home) { return .Personal }
         if usual == "$home/Library/Mobile Documents" || usual.starts_with("$home/Library/Mobile Documents/") ||
             usual == "$home/Library/CloudStorage" || usual.starts_with("$home/Library/CloudStorage/") {
             return .Personal
         }
         if usual == "$home/Library" || usual.starts_with("$home/Library/") { return .AppData }
-        if usual.starts_with("$home/") { return .SystemTech }
+        // Tus carpetas propias (`~/Developer`, `~/Proyectos`…) son tuyas; las ocultas, de los programas.
+        if usual.starts_with("$home/") { return if usual.starts_with("$home/.") { .SystemTech } else { .Personal } }
     }
     if usual == "/Applications" || usual.starts_with("/Applications/") { return .Apps }
     if usual == "/Library" || usual.starts_with("/Library/") { return .AppData }
@@ -170,88 +168,6 @@ pub fn classify_usual_path(usual: str, home: str) -> DiskCategory {
         return .OtherUsers
     }
     .SystemTech
-}
-
-priv fn is_personal_home_path(usual: str, home: str) -> bool {
-    if !usual.starts_with("$home/") { return false }
-    let rel = usual[home.len()..usual.len()].clone()
-    for folder in ["/Desktop", "/Documents", "/Downloads", "/Pictures", "/Movies", "/Music", "/Public"] {
-        if rel == folder || rel.starts_with("$folder/") { return true }
-    }
-    false
-}
-
-/// Etiqueta y explicación en lenguaje humano para los mayores responsables de Datos y Sistema.
-pub fn describe_system_folder(usual: str, home: str) -> (str, str) {
-    if home != "" && usual.starts_with("$home/") {
-        let rel = usual[home.len()..usual.len()].clone()
-        match rel {
-            "/Library/Caches" => return ("Cachés de tus aplicaciones", "Archivos temporales que las apps vuelven a crear si se borran.")
-            "/Library/Application Support" => return ("Datos guardados por tus apps", "Datos internos, extensiones y copias guardadas por tus apps.")
-            "/Library/Containers" => return ("Datos privados de tus apps", "El espacio propio de cada app, con sus documentos y ajustes.")
-            "/Library/Group Containers" => return ("Datos compartidos entre apps", "Datos compartidos por suites como Microsoft Office o grupos de apps.")
-            "/Library/Developer" => return ("Herramientas de Xcode y simuladores", "Simuladores de iOS y compilaciones temporales de Xcode.")
-            "/Library/Logs" => return ("Registros de diagnóstico", "Archivos de registro generados por las apps para depurar errores.")
-            "/Library/Mail" => return ("Correo descargado", "Copias locales de correos y adjuntos de la app Mail.")
-            "/Library/Messages" => return ("Adjuntos de Mensajes", "Fotos, vídeos y archivos recibidos en la app Mensajes.")
-            "/Library/Application Support/MobileSync" => return ("Copias de seguridad de iPhone/iPad", "Backups locales de dispositivos iOS guardados en este Mac.")
-            "/Developer" => return ("Proyectos de desarrollo", "Repositorios, compilaciones y entornos de trabajo.")
-            "/.ollama" | "/.lmstudio" => return ("Modelos de IA locales", "Archivos grandes de modelos de inteligencia artificial descargados.")
-            "/.Trash" => return ("Papelera", "Archivos eliminados que siguen ocupando espacio hasta vaciar la Papelera.")
-            _ => {}
-        }
-    }
-    match usual {
-        "/Library/Caches" => ("Cachés compartidas del Mac", "Cachés compartidas por el sistema y apps instaladas para todos los usuarios.")
-        "/Library/Application Support" => ("Datos de apps para todo el Mac", "Recursos compartidos por aplicaciones instaladas en el Mac.")
-        "/Library/Developer" => ("Herramientas de desarrollo del sistema", "Herramientas de línea de comandos y componentes de Xcode.")
-        "/private/var" => ("Datos internos de macOS", "Memoria virtual, bases de datos y archivos internos gestionados por macOS.")
-        "/opt" | "/usr/local" => ("Herramientas instaladas por Terminal", "Paquetes y utilidades instalados fuera de Aplicaciones.")
-        _ => (last_path_name(usual), "Carpeta del sistema o de aplicaciones en tu volumen de datos.")
-    }
-}
-
-priv fn last_path_name(path: str) -> str {
-    let parts = path.split("/")
-    if parts.is_empty() { path.clone() } else { parts[parts.len() - 1].clone() }
-}
-
-priv fn collect_top_system_contributors(d: Disk, home: str, limit: u64) -> Vec<TopContributor> {
-    let targets: Vec<str> = []
-    if home != "" {
-        for sub in [
-            "$home/Library/Caches"
-            "$home/Library/Application Support"
-            "$home/Library/Containers"
-            "$home/Library/Group Containers"
-            "$home/Library/Developer"
-            "$home/Library/Logs"
-            "$home/Library/Mail"
-            "$home/Library/Messages"
-            "$home/Developer"
-            "$home/.ollama"
-            "$home/.lmstudio"
-        ] {
-            targets.push(sub.clone())
-        }
-    }
-    for sys in ["/Library/Caches", "/Library/Application Support", "/Library/Developer", "/private/var", "/opt", "/usr/local"] {
-        targets.push(sys.clone())
-    }
-
-    let items: Vec<TopContributor> = []
-    for path in targets {
-        if d.find_by_usual_path(path) is .Some(node) {
-            let bytes = d.bytes(node)
-            if bytes >= 10_000_000 {
-                let (title, explanation) = describe_system_folder(path, home)
-                let category = classify_usual_path(path, home)
-                items.push(TopContributor { node, path: path.clone(), title, explanation, bytes, category })
-            }
-        }
-    }
-    items.sort_by { (a: TopContributor, b: TopContributor) -> Ordering => b.bytes.cmp(a.bytes) }
-    if items.len() > limit { items.slice(0, limit) } else { items }
 }
 
 /// Detector conservador de cachés limpiables:
@@ -280,15 +196,15 @@ pub fn collect_cache_candidates_with_running(d: Disk, home_raw: str, running_app
             let tier = if is_known_safe { CacheTier.Safe } else { CacheTier.Review }
             let friendly = friendly_cache_name(name)
             let explanation = if is_running {
-                "La aplicación está abierta ahora mismo. Ciérrala antes de limpiar esta caché."
+                "La app está abierta: ciérrala antes."
             } else if incomplete {
-                "Carpeta escaneada solo parcialmente. Revísala antes de limpiar."
+                "No hemos podido verla entera."
             } else if is_known_safe {
-                "Archivos temporales que la aplicación vuelve a crear si los necesita."
+                "La app la vuelve a crear si la necesita."
             } else if has_sensitive_state {
-                "Contiene datos locales o archivos web guardados. Revísala antes de limpiar."
+                "Puede guardar datos de webs o de la propia app."
             } else {
-                "Caché no verificada como 100 % regenerable. Revísala antes de limpiar."
+                "No sabemos si la app la vuelve a crear entera."
             }
             out.push(CacheCandidate {
                 node: child
@@ -318,7 +234,7 @@ pub fn collect_cache_candidates_with_running(d: Disk, home_raw: str, running_app
                 node: child
                 path: d.usual_path_of(child)
                 title: "Registros de $friendly"
-                explanation: "Archivos de diagnóstico de la app; se pueden mover a la Papelera sin perder datos."
+                explanation: "Archivos de diagnóstico: no pierdes datos."
                 bytes
                 tier
                 is_dir: d.is_dir(child)
@@ -338,7 +254,7 @@ pub fn collect_cache_candidates_with_running(d: Disk, home_raw: str, running_app
                     node: child
                     path: d.usual_path_of(child)
                     title: "Instalador: $name"
-                    explanation: "Si ya instalaste esta app, normalmente ya no necesitas el instalador."
+                    explanation: "Si ya instalaste la app, no lo necesitas."
                     bytes
                     tier: .Review
                     is_dir: false
@@ -358,7 +274,7 @@ pub fn collect_cache_candidates_with_running(d: Disk, home_raw: str, running_app
                 node: child
                 path: d.usual_path_of(child)
                 title: "Estado de ventanas de $friendly"
-                explanation: "Recuerda qué ventanas estaban abiertas; no borra documentos ni ajustes."
+                explanation: "Solo recuerda qué ventanas tenías abiertas."
                 bytes
                 tier: .Review
                 is_dir: d.is_dir(child)

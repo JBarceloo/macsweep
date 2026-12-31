@@ -1,59 +1,66 @@
 /// Vista 5: Historial de lo que MacSweep movió a la Papelera (solo lectura).
 namespace macsweep
 
-pub fn draw_history(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
-    v.row("hi_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
-        v.col("hi_titles", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-            v.text("hi_title", "Historial", text_style(mut v, 24.0, ui.FACE_BOLD, pal.text))
-            v.describe_heading()
-            v.text("hi_sub", "Lo que MacSweep ha movido a la Papelera, de lo más reciente a lo más antiguo.", text_style(mut v, 13.5, ui.FACE_REGULAR, pal.muted))
+pub fn draw_history_header(s: AppState, mut v: ui.View<Msg>) {
+    let trash = s.breakdown.totals[DiskCategory.Trash.ix()]
+    let sub = if s.scan_done && trash > 0 { "La Papelera ocupa ${size_text(trash)} hasta que la vacíes." } else { "Lo que has movido a la Papelera con MacSweep." }
+    page_header(mut v, "Historial", sub, false, s.theme) { mut v =>
+        if !s.history.is_empty() {
+            button(mut v, "hi_det", if s.show_history_details { "Ocultar rutas" } else { "Ver rutas" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .ToggleHistoryDetails)
         }
-        button(mut v, "hi_reload", if s.history_loading { "Leyendo…" } else { "Actualizar" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.history_loading }, s.theme, .RefreshHistory)
-    }
-    v.text_box("hi_how", "Para recuperar algo: abre la Papelera y arrástralo de vuelta a su carpeta original (la ves en «Ver detalles»).", .Fill, .Hug, text_style(mut v, 13.0, ui.FACE_REGULAR, pal.text))
-    v.row("hi_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        icon_button(mut v, "hi_reload", "arrow.clockwise", "Actualizar historial", 28.0, true, s.theme, .RefreshHistory)
         button(mut v, "hi_trash", "Abrir Papelera", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .OpenTrash)
-        button(mut v, "hi_det", if s.show_history_details { "Ocultar detalles" } else { "Ver detalles" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .ToggleHistoryDetails)
     }
+}
 
+/// El registro no guarda si era carpeta: se deduce del nombre y de dónde estaba.
+priv fn looks_like_folder(path: str) -> bool {
+    let name = last_component(path)
+    if name.ends_with(".app") || !name.contains(".") { return true }
+    path.contains("/Library/") && !name.ends_with(".plist") && !name.ends_with(".log")
+}
+
+pub fn draw_history(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
     if s.history_failed {
-        ui.kit.callout(mut v, "hi_err", .Warn, "No se pudo leer el historial", "El archivo existe pero macOS no dejó abrirlo.", s.theme)
+        callout(mut v, "hi_err", .Warn, "No se pudo leer el historial", "El archivo existe pero macOS no dejó abrirlo.", s.theme)
         return
     }
     if s.history.is_empty() {
-        let msg = if s.history_loading { "Leyendo el historial…" } else { "Aquí aparecerá lo que muevas a la Papelera con MacSweep." }
-        ui.kit.callout(mut v, "hi_none", .Info, if s.history_loading { "Un momento" } else { "Todavía no hay nada" }, msg, s.theme)
+        if s.history_loading { callout(mut v, "hi_wait", .Info, "", "Leyendo el historial…", s.theme) }
+        else { empty_state(mut v, "clock.arrow.circlepath", "Todavía no hay nada", "Aquí aparecerá lo que muevas a la Papelera.", s.theme, .None) }
         return
     }
 
     let shown = std.num.min(s.history.len(), s.history_limit)
-    ui.kit.card_toned(mut v, "hi_card", .Default, s.theme) { mut v =>
-        for i in 0..shown {
-            let h = s.history[i]
-            let key = "hi_$i"
-            let title = moved_name(h.source_path, s.app_names)
-            v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                v.col("${key}_c", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                    v.text("${key}_n", ui.tokens.fit(title, 56, .Middle), text_style(mut v, 13.5, ui.FACE_SEMIBOLD, pal.text))
-                    let state = match h.state {
-                        .InTrash => "En la Papelera (aún ocupa)"
-                        .Gone => "Ya no está en la Papelera"
-                        .Unknown => "No sabemos si sigue en la Papelera"
-                    }
-                    v.text("${key}_m", "${h.when} · ${size_text(h.bytes)} · $state", text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
-                    if s.show_history_details {
-                        v.text_box("${key}_p", "Estaba en: ${h.source_path}", .Fill, .Hug, text_style(mut v, 11.0, ui.FACE_REGULAR, pal.muted))
-                        if h.trash_path != "" {
-                            v.text_box("${key}_t", "En la Papelera como: ${h.trash_path}", .Fill, .Hug, text_style(mut v, 11.0, ui.FACE_REGULAR, pal.muted))
+    panel(mut v, "hi_card", s.theme) { mut v =>
+        v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            for i in 0..shown {
+                let h = s.history[i]
+                let title = moved_name(h.source_path, s.app_names)
+                v.row("hi_$i", ui.Box { w: .Fill, h: .Hug, min_h: 50.0, gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 5.0) }) { mut v =>
+                    finder_icon(mut v, "ico", h.source_path, looks_like_folder(h.source_path), 30.0)
+                    v.col("c", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("n", ui.tokens.fit(title, 52, .Middle), text_style(mut v, 13.5, ui.FACE_MEDIUM, pal.text))
+                        let state = match h.state {
+                            .InTrash => "En la Papelera (aún ocupa)"
+                            .Restored => "Devuelto a su sitio"
+                            .Gone => "Ya no está en la Papelera"
+                            .Unknown => "No sabemos si sigue en la Papelera"
+                        }
+                        v.text("m", "${h.when} · $state", text_style(mut v, 11.5, ui.FACE_REGULAR, pal.muted))
+                        if s.show_history_details {
+                            paragraph(mut v, "p", "Estaba en: ${h.source_path}", 11.5, ui.FACE_REGULAR, pal.muted)
+                            if h.trash_path != "" { paragraph(mut v, "t", "En la Papelera como: ${h.trash_path}", 11.5, ui.FACE_REGULAR, pal.muted) }
                         }
                     }
-                }
-                if h.state == .InTrash {
-                    button(mut v, "${key}_f", "Mostrar en Finder", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .RevealHistory(i))
-                    v.describe_label("Mostrar en Finder: $title")
+                    right_text(mut v, "b", size_text(h.bytes), 72.0, 13.5, ui.FACE_SEMIBOLD, pal.text)
+                    if h.state == .InTrash {
+                        icon_button(mut v, "f", "arrow.up.forward.square", "Mostrar en Finder: $title", 28.0, false, s.theme, .RevealHistory(i))
+                    } else {
+                        v.spacer("f_gap", .Fixed(28.0), .Fixed(28.0))
+                    }
                 }
             }
-            v.rect("${key}_g", ui.Box { w: .Fill, h: .Fixed(8.0) })
         }
         if s.history.len() > shown {
             button(mut v, "hi_more", "Mostrar más (${s.history.len() - shown} restantes)", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, s.theme, .ShowMoreHistory)

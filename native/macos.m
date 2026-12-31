@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
@@ -253,6 +254,17 @@ int32_t macsweep_trash_via_finder(
         if ([trimmed containsString:@"(-1743)"]) return 2;
         if ([trimmed containsString:@"(-1712)"]) return 3;
         return 4;
+    }
+}
+
+// Devuelve algo de la Papelera a su sitio sin pisar nunca lo que ya haya allí (RENAME_EXCL).
+// Retorna 0 si se movió o el `errno` del fallo.
+int32_t macsweep_restore_item(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
+    @autoreleasepool {
+        NSString *src = nsstring_from_bytes(from, from_len);
+        NSString *dst = nsstring_from_bytes(to, to_len);
+        if (![src hasPrefix:@"/"] || ![dst hasPrefix:@"/"]) return EINVAL;
+        return renamex_np(src.fileSystemRepresentation, dst.fileSystemRepresentation, RENAME_EXCL) == 0 ? 0 : errno;
     }
 }
 

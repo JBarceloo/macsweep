@@ -1,0 +1,280 @@
+/// Borrar archivos propios desde cualquier sección: qué se puede marcar, selección y deshacer.
+namespace macsweep
+
+priv const P6_HOME: str = "/Users/ana"
+
+test "archivos propios: solo se autoriza contenido de tus carpetas" {
+    for path in [
+        "/Users/ana/Movies/viaje.mov"
+        "/Users/ana/Downloads/copia.zip"
+        "/Users/ana/Documents/Proyectos"
+        "/Users/ana/Developer/web/node_modules"
+        "/Users/ana/Desktop/nota.txt"
+        "/Users/ana/Movies/Boda.fcpbundle"
+        "/Users/ana/Proyectos"
+    ] {
+        assert is_authorized_root(path, P6_HOME, .UserFiles)
+    }
+    for path in [
+        ""
+        "/"
+        "/Users"
+        "/Users/ana"
+        "/Users/ana/"
+        "/Users/ana/Documents"
+        "/Users/ana/documents"
+        "/Users/ana/Desktop"
+        "/Users/ana/Library"
+        "/Users/ana/Library/Mail"
+        "/Users/ana/library/Application Support/Fotolab"
+        "/Users/ana/.ssh"
+        "/Users/ana/.Trash/viejo.iso"
+        "/Users/ana/Documents/.git/config"
+        "/Users/ana/Documents/../../otro/x"
+        "/Users/ana/Documents/./x"
+        "/Users/ana/Documents//x"
+        "/Users/ana/Pictures/Fototeca.photoslibrary"
+        "/Users/ana/Pictures/Fototeca.photoslibrary/originals/1.heic"
+        "/Users/ana/Movies/Boda.fcpbundle/evento"
+        "/Users/ana/Applications/Fotolab.app"
+        "/Users/anabel/Documents/x"
+        "/Users/otra/Documents/x"
+        "/Applications/Fotolab.app"
+        "/System/Library/x"
+        "/Library/Caches/x"
+        "/private/var/vm/swapfile0"
+        "/etc/hosts"
+    ] {
+        assert !is_authorized_root(path, P6_HOME, .UserFiles)
+    }
+    // Sin carpeta personal conocida no se autoriza nada.
+    assert !is_authorized_root("/Users/ana/Movies/viaje.mov", "", .UserFiles)
+}
+
+test "el candado dice qué hacer en cada caso" {
+    for (path, why) in [
+        ("/Users/ana/.Trash/viejo.iso", "Ya está en la Papelera.")
+        ("/Users/ana/Library/Messages", "Bórralo desde la app Mensajes.")
+        ("/Users/ana/Library", "Son datos de tus apps: se van al desinstalarlas.")
+        ("/Users/ana/Library/Application Support/MobileSync/Backup", "Son copias de tu iPhone o iPad: bórralas desde Finder.")
+        ("/Applications/Fotolab.app", "Se quita desde Desinstalar.")
+        ("/Users/otra/x", "No es de tu cuenta.")
+        ("/private/var", "Lo gestiona macOS.")
+    ] {
+        assert user_file_block(path, P6_HOME) == why
+    }
+}
+
+priv struct P6 {
+    st: AppState
+    movies: u32
+    trip: u32
+    edit: u32
+    clip: u32
+    photos: u32
+    spotify: u32
+}
+
+priv fn p6_state() -> P6 {
+    let st = AppState.new(P6_HOME, .Dark, true, VolumeStats { container_total: 500_000_000_000, container_free: 300_000_000_000, data_used: 180_000_000_000, valid: 1 }, 0)
+    st.pending_jobs = []
+    let d = Disk.new("/System/Volumes/Data", 1_700_000_000)
+    let users = add_synth_p2(mut d, 0, "Users", true, 0)
+    let ana = add_synth_p2(mut d, users, "ana", true, 0)
+    let _ = add_synth_p2(mut d, ana, ".Trash", true, 10_000_000)
+    let movies = add_synth_p2(mut d, ana, "Movies", true, 0)
+    let trip = add_synth_p2(mut d, movies, "viaje.mov", false, 700_000_000)
+    let edit = add_synth_p2(mut d, movies, "Montaje", true, 0)
+    let clip = add_synth_p2(mut d, edit, "final.mov", false, 300_000_000)
+    let pics = add_synth_p2(mut d, ana, "Pictures", true, 0)
+    let photos = add_synth_p2(mut d, pics, "Fototeca.photoslibrary", true, 5_000_000_000)
+    let lib = add_synth_p2(mut d, ana, "Library", true, 0)
+    let caches = add_synth_p2(mut d, lib, "Caches", true, 0)
+    let spotify = add_synth_p2(mut d, caches, "com.spotify.client", true, 90_000_000)
+    st.disk = move d
+    st.scanning = false
+    st.scan_done = true
+    st.recompute_breakdown()
+    P6 { st, movies, trip, edit, clip, photos, spotify }
+}
+
+test "casillas: qué se marca, qué solo se abre y qué lleva candado" {
+    let p = p6_state()
+    assert p.st.pick(p.trip) is .Free && p.st.pick(p.edit) is .Free && p.st.pick(p.spotify) is .Free
+    assert p.st.pick(p.movies) is .OpenOnly
+    assert p.st.pick(p.photos) is .Locked(_)
+    assert p.st.pick(0) is .OpenOnly
+    // Los más pesados: archivos que sí se pueden quitar, de mayor a menor.
+    assert p.st.heavy_files == [p.trip, p.clip]
+    // Lo que no se pudo leer entero no se puede marcar.
+    p.st.disk.nodes[p.edit.to_u64()].incomplete = true
+    assert p.st.pick(p.edit) is .Locked(_)
+    // Un análisis a medias lo bloquea todo.
+    p.st.disk.mark_cancelled()
+    assert p.st.pick(p.trip) is .Locked(_)
+}
+
+test "marcar una carpeta absorbe lo de dentro y nunca cuenta dos veces" {
+    let p = p6_state()
+    p.st.handle_msg(.ToggleItem(p.clip))
+    p.st.handle_msg(.ToggleItem(p.edit))
+    assert p.st.selection_summary() == (1, 300_000_000)
+    assert p.st.is_covered(p.clip)
+    // Lo de dentro ya va con su carpeta: pulsarlo no lo añade.
+    p.st.handle_msg(.ToggleItem(p.clip))
+    assert p.st.selection_summary() == (1, 300_000_000)
+    // Lo bloqueado y las carpetas principales no se pueden colar.
+    p.st.handle_msg(.ToggleItem(p.photos))
+    p.st.handle_msg(.ToggleItem(p.movies))
+    assert p.st.selection_summary() == (1, 300_000_000)
+    // La selección se conserva al cambiar de sección y al sumar las cachés seguras.
+    p.st.handle_msg(.SelectSection(.History))
+    p.st.handle_msg(.QuickCleanSafe)
+    assert p.st.selection_summary() == (2, 390_000_000)
+    p.st.handle_msg(.ToggleItem(p.edit))
+    assert p.st.selection_summary() == (1, 90_000_000)
+    p.st.handle_msg(.ClearSelection)
+    assert p.st.selection_summary() == (0, 0)
+}
+
+test "mover y deshacer dejan el árbol y las cuentas exactamente como estaban" {
+    let p = p6_state()
+    let total = p.st.disk.bytes(0)
+    let files = p.st.disk.files
+    let personal = p.st.breakdown.totals[DiskCategory.Personal.ix()]
+    let trash = p.st.breakdown.totals[DiskCategory.Trash.ix()]
+    p.st.handle_msg(.OpenFolder(p.edit))
+    p.st.handle_msg(.ToggleItem(p.edit))
+    p.st.handle_msg(.ToggleItem(p.spotify))
+    p.st.handle_msg(.MoveSelection)
+    assert p.st.pending_jobs.len() == 1
+    if p.st.pending_jobs[0] is .PrepareTrash { items, .. } {
+        assert items.len() == 2
+        for it in items {
+            assert it.scope == (if it.node == p.spotify { DeleteScope.CacheCleanup } else { DeleteScope.UserFiles })
+        }
+    } else { assert false }
+    // Mientras se mueve, no se puede cambiar lo marcado.
+    p.st.handle_msg(.ToggleItem(p.trip))
+    assert p.st.selection_summary() == (2, 390_000_000)
+
+    let gen = p.st.scan_gen
+    let moved: Vec<MovedRecord> = [
+        MovedRecord { node: p.edit, source_path: "/Users/ana/Movies/Montaje", trash_path: "/Users/ana/.Trash/Montaje", bytes: 300_000_000, dev: 1, ino: 2 }
+        MovedRecord { node: p.spotify, source_path: "/Users/ana/Library/Caches/com.spotify.client", trash_path: "/Users/ana/.Trash/com.spotify.client", bytes: 90_000_000, dev: 1, ino: 3 }
+    ]
+    p.st.apply_done(.TrashCompleted { gen, report: TrashReport { moved_count: 2, moved_bytes: 390_000_000, moved: moved.clone() }, volume: p.st.account.stats })
+    assert p.st.selection_summary() == (0, 0)
+    assert p.st.explorer_node == p.movies
+    assert p.st.breakdown.totals[DiskCategory.Personal.ix()] == personal - 300_000_000
+    assert p.st.breakdown.totals[DiskCategory.Trash.ix()] == trash + 390_000_000
+    assert p.st.can_undo()
+
+    // Solo vuelve uno: el otro sigue en la Papelera, con su motivo, y se puede reintentar.
+    p.st.handle_msg(.UndoTrash)
+    assert p.st.trash_ui is .Restoring && p.st.is_moving_trash()
+    p.st.apply_done(.TrashRestored { gen, result: RestoreReport { restored: [moved[0].clone()], failures: [TrashFailure { path: moved[1].source_path.clone(), reason: "x" }] }, volume: p.st.account.stats })
+    assert p.st.breakdown.totals[DiskCategory.Personal.ix()] == personal
+    if p.st.trash_ui is .InTrash(left) { assert left.moved_count == 1 && left.moved_bytes == 90_000_000 } else { assert false }
+
+    p.st.handle_msg(.UndoTrash)
+    p.st.apply_done(.TrashRestored { gen, result: RestoreReport { restored: [moved[1].clone()] }, volume: p.st.account.stats })
+    assert p.st.trash_ui is .Idle
+    assert p.st.disk.bytes(0) == total && p.st.disk.files == files
+    assert p.st.breakdown.totals[DiskCategory.Trash.ix()] == trash
+    assert p.st.disk.children_sorted(p.edit) == [p.clip]
+    assert p.st.pick(p.spotify) is .Free
+}
+
+test "sin acceso total no se ofrece deshacer, y una desinstalación tampoco" {
+    let p = p6_state()
+    let one = MovedRecord { node: p.trip, source_path: "/Users/ana/Movies/viaje.mov", trash_path: "/Users/ana/.Trash/viaje.mov", bytes: 1 }
+    p.st.trash_ui = .InTrash(TrashReport { moved_count: 1, moved: [one.clone()] })
+    assert p.st.can_undo()
+    p.st.has_fda = false
+    assert !p.st.can_undo()
+    p.st.handle_msg(.UndoTrash)
+    assert p.st.trash_ui is .InTrash(_) && p.st.pending_jobs.is_empty()
+    p.st.has_fda = true
+    p.st.trash_ui = .InTrash(TrashReport { moved_count: 1, moved: [one.clone()], app_name: "Fotolab" })
+    assert !p.st.can_undo()
+}
+
+test "explorador: categoría, carpeta y vuelta atrás" {
+    let p = p6_state()
+    p.st.handle_msg(.OpenCategory(.Personal))
+    assert p.st.section == .Explorer && p.st.explorer_node == 0
+    assert p.st.explorer_category == .Some(.Personal)
+    p.st.handle_msg(.OpenFolder(p.movies))
+    p.st.handle_msg(.OpenFolder(p.edit))
+    assert p.st.explorer_category == .Some(.Personal)
+    p.st.handle_msg(.ExplorerBack)
+    assert p.st.explorer_node == p.movies
+    p.st.handle_msg(.ExplorerBack)
+    assert p.st.explorer_node == 0 && p.st.explorer_category == .Some(.Personal)
+    p.st.handle_msg(.ExplorerBack)
+    assert p.st.explorer_category is .None
+    p.st.handle_msg(.OpenCategory(.Trash))
+    assert p.st.section == .History
+}
+
+test "Desinstalar desde el Explorador nunca acaba señalando otra app" {
+    let p = p6_state()
+    let apps = add_synth_p2(mut p.st.disk, 0, "Applications", true, 0)
+    let one = add_synth_p2(mut p.st.disk, apps, "Fotolab.app", true, 5_000_000)
+    let other = add_synth_p2(mut p.st.disk, apps, "MacSweep.app", true, 5_000_000)
+    p.st.installed_apps = [InstalledApp { name: "Fotolab", bundle_id: "org.example.fotolab", version: "1", path: "/Applications/Fotolab.app" }]
+    p.st.handle_msg(.UninstallNode(other))
+    assert p.st.section == .Overview && p.st.notice != ""
+    p.st.handle_msg(.UninstallNode(one))
+    assert p.st.section == .Uninstaller && p.st.selected_app_path == "/Applications/Fotolab.app"
+}
+
+priv fn p6_entry(path: str) -> (u64, u64) needs { std.os.Libc } {
+    let .Some((dev, ino, _)) = inspect_for_plan(path) else { return (0, 0) }
+    (dev, ino)
+}
+
+test "deshacer en disco: devuelve lo suyo y no pisa ni confunde nada" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-undo")?
+        defer { let _ = try tmp.close() }
+        // Ruta real: en macOS `/var` es un enlace y `restore_one` no cruza enlaces.
+        let raw = tmp.path()
+        let home = if raw.starts_with("/var/") { "/private$raw" } else { raw.clone() }
+        std.sys.Fs.make_dir_all("$home/.Trash")?
+        std.sys.Fs.make_dir_all("$home/Movies")?
+        for name in ["bien", "ocupado", "suplantado"] { std.sys.write_text("$home/.Trash/$name", name)? }
+        std.sys.write_text("$home/Movies/ocupado", "original")?
+        let records: Vec<MovedRecord> = []
+        for name in ["bien", "ocupado", "suplantado", "perdido"] {
+            let (dev, ino) = p6_entry("$home/.Trash/$name")
+            records.push(MovedRecord { source_path: "$home/Movies/$name", trash_path: "$home/.Trash/$name", bytes: 1, dev, ino: if name == "suplantado" { ino + 1 } else { ino } })
+        }
+        // Rutas que no son de la Papelera, o destinos fuera de la carpeta personal, ni se intentan.
+        let (dev, ino) = p6_entry("$home/Movies/ocupado")
+        records.push(MovedRecord { source_path: "$home/Movies/otro", trash_path: "$home/Movies/ocupado", bytes: 1, dev, ino })
+        records.push(MovedRecord { source_path: "/tmp/macsweep-fuera", trash_path: "$home/.Trash/ocupado", bytes: 1, dev, ino })
+
+        let result = restore_from_trash(records, home, 10)
+        assert result.restored.len() == 1 && result.failures.len() == 5
+        assert probe_path("$home/Movies/bien") == .Present && probe_path("$home/.Trash/bien") == .Missing
+        let kept = std.sys.Fs.read("$home/Movies/ocupado")?
+        assert std.text.from_utf8_lossy(kept.view_of()) == "original"
+        assert probe_path("$home/.Trash/ocupado") == .Present
+        assert probe_path("$home/Movies/suplantado") == .Missing
+        assert probe_path("$home/Movies/otro") == .Missing
+    }
+}
+
+test "el historial marca lo devuelto y no lo enseña dos veces" {
+    let text = """
+        {"ts":1,"bytes":5,"group":"Archivo","source":"/Users/ana/Movies/a.mov","trash":"/Users/ana/.Trash/a.mov"}
+        {"ts":2,"bytes":5,"group":"Restaurado","source":"/Users/ana/Movies/a.mov","trash":"/Users/ana/.Trash/a.mov"}
+        {"ts":3,"bytes":5,"group":"Archivo","source":"/Users/ana/Movies/a.mov","trash":"/Users/ana/.Trash/a.mov"}
+        """
+    let items = parse_history(text)
+    assert items.len() == 2
+    assert items[0].ts == 3 && items[0].state == .Unknown
+    assert items[1].ts == 1 && items[1].state == .Restored
+}

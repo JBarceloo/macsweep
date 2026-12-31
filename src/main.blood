@@ -381,18 +381,13 @@ priv fn desktop_worker(
             .Reveal(path) => {
                 let _ = reveal_in_finder(path)
             }
-            .PrepareCacheTrash { gen, items } => {
-                // Construye el plan inmutable ANTES de abrir el diálogo de confirmación (A2 + A4).
+            .PrepareTrash { gen, items } => {
+                // Construye el plan inmutable con la identidad de cada elemento antes de moverlo (A2 + A4).
                 let running = running_app_bundle_ids()
                 let plan: Vec<PlannedItem> = []
                 let skipped_running: Vec<str> = []
-                let safe_count: u64 = 0
-                let safe_bytes: u64 = 0
-                let review_count: u64 = 0
-                let review_bytes: u64 = 0
-
                 for req in items {
-                    if cache_belongs_to_running_app(req.name, running) {
+                    if req.scope == .CacheCleanup && cache_belongs_to_running_app(req.name, running) {
                         skipped_running.push(req.path.clone())
                         continue
                     }
@@ -400,13 +395,6 @@ priv fn desktop_worker(
                         // Si teníamos la identidad del escaneo (`dir_ids`), verificar que no cambió.
                         if req.scan_dev != 0 && req.scan_ino != 0 && (dev != req.scan_dev || ino != req.scan_ino) {
                             continue
-                        }
-                        if req.group == "Segura" {
-                            safe_count += 1
-                            safe_bytes += req.bytes
-                        } else {
-                            review_count += 1
-                            review_bytes += req.bytes
                         }
                         plan.push(PlannedItem {
                             node: req.node
@@ -417,43 +405,47 @@ priv fn desktop_worker(
                             ino
                             group: req.group.clone()
                             reason: req.reason.clone()
+                            scope: req.scope
                         })
                     }
                 }
                 let _ = results.try_send(.PlanPrepared {
                     gen
                     plan: dedupe_nested_plan(plan)
-                    safe_count
-                    safe_bytes
-                    review_count
-                    review_bytes
                     skipped_running
                 })
             }
-            .ExecuteCacheTrash { gen, plan } => {
+            .ExecuteTrash { gen, plan, skipped_running } => {
                 // Re-comprobar apps abiertas justo antes de mover (A4).
                 let running = running_app_bundle_ids()
-                let ready: Vec<PlannedItem> = []
+                let caches: Vec<PlannedItem> = []
+                let files: Vec<PlannedItem> = []
                 let pre_failures: Vec<TrashFailure> = []
+                for path in skipped_running {
+                    pre_failures.push(TrashFailure { path: path.clone(), reason: "Su aplicación está abierta: ciérrala primero." })
+                }
                 for it in plan {
-                    let parts = it.path.split("/")
-                    let base = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
-                    if cache_belongs_to_running_app(base, running) {
-                        pre_failures.push(TrashFailure {
-                            path: it.path.clone()
-                            reason: "La aplicación se abrió antes de mover la caché."
-                        })
+                    if it.scope != .CacheCleanup {
+                        files.push(it.clone())
+                    } else if cache_belongs_to_running_app(last_component(it.path), running) {
+                        pre_failures.push(TrashFailure { path: it.path.clone(), reason: "Su aplicación está abierta: ciérrala primero." })
                     } else {
-                        ready.push(it.clone())
+                        caches.push(it.clone())
                     }
                 }
                 let now_sec = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
-                let report = execute_trash_plan(ready, home, .CacheCleanup, now_sec)
+                let report = execute_trash_plan(caches, home, .CacheCleanup, now_sec)
+                report.absorb(execute_trash_plan(files, home, .UserFiles, now_sec))
                 for pf in pre_failures {
                     report.failed_count += 1
                     report.failures.push(pf.clone())
                 }
                 let _ = results.try_send(.TrashCompleted { gen, report, volume: read_volume_stats() })
+            }
+            .RestoreTrash { gen, moved } => {
+                let now_sec = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+                let result = restore_from_trash(moved, home, now_sec)
+                let _ = results.try_send(.TrashRestored { gen, result, volume: read_volume_stats() })
             }
             .CheckTrashEmptied { moved } => {
                 let tally = tally_trash(moved)
@@ -557,7 +549,7 @@ priv fn run_gui() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sy
                                 toolbar: ui.app.Toolbar.Unified { sidebar_w: SIDEBAR_W }
                             }
                             theme: st.theme
-                            capacity: 2048u64
+                            capacity: 4096u64
                         }
                         sh.window_with(WinId.Main, "MacSweep", spec)
                         // Frecuencia adaptativa: 33 ms activo (escaneo/movimiento), 250 ms en reposo.
@@ -575,6 +567,8 @@ priv fn run_gui() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sy
                         }
                         // Vaciar resultados del worker solo en `Tick` para que un clic no se aplique sobre un árbol cambiado.
                         if msg is .Tick {
+                            // Sigue al modo claro u oscuro del Mac sin tener que reiniciar.
+                            st.theme = system_theme()
                             let start = std.perf.now_ns()
                             while results.try_recv() is .Ok(done) {
                                 st.apply_done(move done)

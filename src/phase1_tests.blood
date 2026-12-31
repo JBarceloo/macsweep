@@ -62,11 +62,11 @@ test "invariante de contabilidad: suma de categorias iguala exactamente al total
     let b = compute_breakdown_with_running(d, home, std.Set.new())
     assert b.sum_categories() == d.bytes(0)
     assert b.totals[DiskCategory.Apps.ix()] == 400_000_000
-    assert b.totals[DiskCategory.Personal.ix()] == 2_000_000_000 + 1_500_000_000 + 1_200_000_000 + 900_000_000
+    assert b.totals[DiskCategory.Personal.ix()] == 2_000_000_000 + 1_500_000_000 + 1_200_000_000 + 900_000_000 + 3_000_000_000
     assert b.totals[DiskCategory.Trash.ix()] == 800_000_000
     assert b.totals[DiskCategory.OtherUsers.ix()] == 250_000_000 + 350_000_000
     assert b.totals[DiskCategory.AppData.ix()] == 600_000_000 + 300_000_000 + 2_500_000_000 + 1_100_000_000
-    assert b.totals[DiskCategory.SystemTech.ix()] == 500_000 + 3_000_000_000 + 4_000_000_000
+    assert b.totals[DiskCategory.SystemTech.ix()] == 500_000 + 4_000_000_000
 }
 
 test "VolumeAccount expone sobreconteo APFS cuando lo escaneado supera data_used" {

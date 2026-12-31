@@ -1,230 +1,227 @@
-/// Vista 2: Explorador de espacio (solo lectura + Mostrar en Finder).
-/// Dos pestañas claras: "Por carpetas" (con breadcrumbs contraídos y barras adaptables)
-/// y "Archivos grandes" (> 100 MB) filtrados antes de aplicar el límite.
+/// Vista 2: Explorador. Se entra por categorías hasta cada carpeta, y lo que se puede quitar
+/// lleva casilla. «Más grandes» reúne los archivos de más de 100 MB de todo el disco.
 namespace macsweep
 
 priv const LARGE_FILE_MIN: u64 = 100_000_000
 
-pub fn draw_explorer(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
-    v.text("exp_title", "Explorador de espacio", text_style(mut v, 24.0, ui.FACE_BOLD, pal.text))
-    v.describe_heading()
-    v.text(
-        "exp_sub",
-        "Descubre qué carpetas y archivos ocupan más. Aquí solo inspeccionas y abres en Finder, sin riesgo de borrar por error.",
-        text_style(mut v, 13.5, ui.FACE_REGULAR, pal.muted),
-    )
-
-    let active_tab: u64 = match s.explorer_tab { .Folders => 0, .LargeFiles => 1 }
+pub fn draw_explorer_header(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    let folders = s.explorer_tab == .Folders
+    let node = s.explorer_node
+    let (title, sub): (str, str) = if !folders {
+        ("Más grandes", "Archivos de más de 100 MB, de mayor a menor.")
+    } else if node != 0 {
+        let (name, _) = folder_display(s.disk.usual_path_of(node), s.disk.name(node), s.home, s.app_names)
+        {
+            let above = trail(s, name)
+            (name, if above == "" { size_text(s.disk.bytes(node)) } else { "$above · ${size_text(s.disk.bytes(node))}" })
+        }
+    } else if s.explorer_category is .Some(c) {
+        (c.label(), size_text(s.breakdown.totals[c.ix()]))
+    } else {
+        ("Explorador", "Entra en cada parte y marca lo que sobra.")
+    }
+    page_header(mut v, title, sub, folders && (node != 0 || s.explorer_category is .Some(_)), s.theme) { mut v =>
+        if folders && node != 0 {
+            icon_button(mut v, "bc_finder", "arrow.up.forward.square", "Mostrar esta carpeta en Finder", 30.0, true, s.theme, .RevealNode(node))
+        }
+        draw_scan_button(s, mut v)
+    }
     v.row("exp_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-        ui.kit.segments(mut v, "exp_tabs", ["Por carpetas", "Archivos grandes"], active_tab, 360.0, s.theme) { ix => Msg.SetExplorerTab(ix) }
-        v.rect("exp_top_sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
+        segments(mut v, "exp_tabs", ["Carpetas", "Más grandes"], if folders { 0u64 } else { 1u64 }, 220.0, s.theme) { ix => Msg.SetExplorerTab(ix) }
+        v.rect("sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
         button(mut v, "exp_paths", if s.show_explorer_paths { "Ocultar rutas" } else { "Ver rutas" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .ToggleExplorerPaths)
     }
+    let _ = pal
+}
 
-    if !s.scan_done && !s.scanning {
-        ui.kit.empty_state(
-            mut v,
-            "exp_empty",
-            "folder",
-            "Aún no hay un análisis",
-            "Ejecuta un análisis del disco para explorar tus carpetas y archivos grandes.",
-            "Analizar ahora",
-            s.theme,
-            .Some(.StartFullScan),
-        )
+/// «Tus archivos › Vídeos», como mucho con las dos carpetas más cercanas.
+priv fn trail(s: AppState, title: str) -> str {
+    let .Some(part) = s.part_of(s.explorer_node) else { return "" }
+    let names: Vec<str> = []
+    let at = s.explorer_node
+    while at != part.node && at != 0 {
+        at = s.disk.parent(at)
+        let (name, _) = folder_display(s.disk.usual_path_of(at), s.disk.name(at), s.home, s.app_names)
+        names.push(ui.tokens.fit(name, 20, .Middle))
+    }
+    let out = part.category.label()
+    // Aplicaciones se abre directamente: su nombre ya está en el título.
+    if names.is_empty() && out == title { return "" }
+    if names.len() > 2 { out.push(" › …") }
+    for k in 0..std.num.min(names.len(), 2) {
+        let i = std.num.min(names.len(), 2) - 1 - k
+        out.push(" › ${names[i]}")
+    }
+    out
+}
+
+pub fn draw_explorer(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    if s.scanning {
+        draw_scan_progress(s, pal, mut v)
         return
     }
-
+    if !s.scan_done {
+        empty_state(mut v, "folder", "Aún no hay un análisis", "Analiza el disco para ver qué ocupa cada carpeta.", s.theme, .Some(("Analizar ahora", .StartFullScan)))
+        return
+    }
     match s.explorer_tab {
         .Folders => draw_folders_tab(s, pal, mut v)
         .LargeFiles => draw_large_files_tab(s, pal, mut v)
     }
 }
 
+/// Fondo de una fila: tintada si está marcada.
+pub fn row_style(selected: bool, theme: ui.tokens.Theme, mut v: ui.View<Msg>) -> ui.StyleId {
+    let pal = palette(theme)
+    let on = tint(theme, pal.accent, 0.15)
+    v.style(ui.Style {
+        bg: if selected { .Some(on) } else { .None }
+        hover_bg: .Some(if selected { tint(theme, pal.accent, 0.21) } else { tones(theme).hover })
+        radius: 11.0
+        pad: ui.Insets { left: 4.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true }
+    })
+}
+
+/// Lo que va al principio de la fila: casilla, candado o hueco.
+pub fn draw_pick(s: AppState, node: u32, name: str, mut v: ui.View<Msg>) {
+    match s.pick(node) {
+        .Free => {
+            let covered = s.is_covered(node)
+            let by_parent = covered && !s.selection.contains(node)
+            tick(mut v, "pick", "$name, ${size_text(s.disk.bytes(node))}", covered, s.theme, if by_parent || s.is_moving_trash() { .None } else { .Some(.ToggleItem(node)) })
+        }
+        .Locked(_) => {
+            v.row("pick", ui.Box { w: .Fixed(27.0), h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v =>
+                v.system_symbol("lock", "lock.fill", 17.0, 10.5, 2, .Color { color: palette(s.theme).subtle })
+                v.decorative()
+            }
+        }
+        .OpenOnly => v.spacer("pick", .Fixed(27.0), .Fixed(30.0))
+    }
+}
+
+priv fn is_app_bundle(path: str) -> bool {
+    path.ends_with(".app") && (path.starts_with("/Applications/") || path.contains("/Applications/"))
+}
+
+/// Fila de archivo o carpeta. Pulsarla abre la carpeta o marca el archivo.
+pub fn draw_item_row(s: AppState, key: str, node: u32, title: str, sub: str, part: f32, color: ui.Color, pal: ui.Theme, mut v: ui.View<Msg>, can_open: bool = true) {
+    let path = s.disk.usual_path_of(node)
+    let app = is_app_bundle(path)
+    let opens = can_open && s.disk.is_dir(node) && !app
+    let pick = s.pick(node)
+    let covered = s.is_covered(node)
+    // Cuántas letras caben: el resto de la fila tiene ancho fijo.
+    let room = v.vp().w - SIDEBAR_W - (if app { 500.0f32 } else { 380.0f32 })
+    let shown = if app { title[0..title.len() - 4].clone() } else { title.clone() }
+    let line = if s.show_explorer_paths { path.clone() } else if pick is .Locked(why) { if app { sub.clone() } else { why.clone() } } else { sub.clone() }
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 48.0, gap: 8.0, align: .Center, style: row_style(covered, s.theme, mut v) }) { mut v =>
+        if opens {
+            v.on_click(.OpenFolder(node))
+            v.describe_label("Abrir $title, ${size_text(s.disk.bytes(node))}")
+        } else if pick is .Free {
+            v.on_click(.ToggleItem(node))
+            v.describe_label("$title, ${size_text(s.disk.bytes(node))}")
+        }
+        if app { v.spacer("pick", .Fixed(27.0), .Fixed(30.0)) } else { draw_pick(s, node, title, mut v) }
+        finder_icon(mut v, "ico", path, s.disk.is_dir(node), 30.0)
+        v.col("c", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("n", ui.tokens.fit(shown, (room / 7.6).to_u64(), .Middle), text_style(mut v, 13.5, ui.FACE_MEDIUM, pal.text))
+            if line != "" {
+                if s.show_explorer_paths { paragraph(mut v, "s", line, 11.5, ui.FACE_REGULAR, pal.muted) }
+                else { v.text("s", ui.tokens.fit(line, (room / 6.2).to_u64(), .Right), text_style(mut v, 11.5, ui.FACE_REGULAR, pal.muted)) }
+            }
+        }
+        if app {
+            button(mut v, "un", "Desinstalar…", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .UninstallNode(node))
+            v.describe_label("Desinstalar $title")
+        }
+        meter(mut v, "m", .Fixed(96.0), part, color, "${(part * 100.0).to_u64()} %", s.theme)
+        right_text(mut v, "b", size_text(s.disk.bytes(node)), 68.0, 13.5, ui.FACE_SEMIBOLD, pal.text)
+        icon_button(mut v, "fnd", "arrow.up.forward.square", "Mostrar en Finder: $title", 26.0, false, s.theme, .RevealNode(node))
+        v.stack("chev", ui.Box { w: .Fixed(10.0), h: .Fixed(14.0) }) { mut v =>
+            if opens { v.system_symbol("s", "chevron.right", 12.0, 10.0, 2, .Color { color: pal.subtle }) }
+        }
+        v.decorative()
+    }
+}
+
 priv fn draw_folders_tab(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
-    // Migas de pan desde la raíz hasta la carpeta actual (contraídas si hay > 5 niveles, M9).
-    let trail: Vec<u32> = []
-    let cur = s.explorer_node
-    loop {
-        trail.push(cur)
-        if cur == 0 { break }
-        cur = s.disk.parent(cur)
-        continue()
-    }
-
-    let count = trail.len()
-    v.row("breadcrumbs", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-        if count <= 5 {
-            for k in 0..count {
-                let node = trail[count - 1 - k]
-                let is_last = k + 1 == count
-                button(mut v, "bc_$k", crumb(s, node), ui.kit.ButtonStyle { kind: if is_last { .Secondary } else { .Ghost }, size: .Sm }, s.theme, .OpenFolder(node))
-                if !is_last { v.text("bc_sep_$k", "›", text_style(mut v, 13.0, ui.FACE_REGULAR, pal.muted)) }
-            }
-        } else {
-            // Mostrar raíz › … › abuelo › padre › actual para no aplastar el ancho a 960 pt.
-            let root_node = trail[count - 1]
-            button(mut v, "bc_root", crumb(s, root_node), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .OpenFolder(root_node))
-            v.text("bc_dots", "› … ›", text_style(mut v, 13.0, ui.FACE_REGULAR, pal.muted))
-            for k in 0..3 {
-                let idx = 2 - k
-                let node = trail[idx]
-                let is_last = idx == 0
-                button(mut v, "bc_t_$k", crumb(s, node), ui.kit.ButtonStyle { kind: if is_last { .Secondary } else { .Ghost }, size: .Sm }, s.theme, .OpenFolder(node))
-                if !is_last { v.text("bc_tsep_$k", "›", text_style(mut v, 13.0, ui.FACE_REGULAR, pal.muted)) }
-            }
+    let node = s.explorer_node
+    let .Some(cat) = s.explorer_category else {
+        if node == 0 {
+            draw_categories(s, pal, mut v)
+            return
         }
-    }
-
-    let parent_bytes = s.disk.bytes(s.explorer_node)
-    if s.explorer_node != 0 {
-        v.row("folder_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            v.text("fh_sz", "Total en esta carpeta: ${size_text(parent_bytes)}", text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted))
-            v.rect("fh_sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
-            button(mut v, "bc_finder", "Mostrar carpeta en Finder", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .RevealNode(s.explorer_node))
-        }
-    }
-
-    let kids = s.disk.children_sorted(s.explorer_node)
-    let kids_sum: u64 = 0
-    for k in kids { kids_sum += s.disk.bytes(k) }
-    let loose_small = parent_bytes.saturating_sub(kids_sum)
-
-    if kids.is_empty() && loose_small == 0 {
-        ui.kit.callout(mut v, "folder_empty", .Info, "Carpeta vacía", "Esta carpeta no contiene datos contabilizados.", s.theme)
+        draw_children(s, s.disk.children_sorted(node), s.disk.bytes(node), pal.accent, pal, mut v)
         return
     }
-
-    let show_count = std.num.min(kids.len(), s.explorer_limit)
-    ui.kit.card_toned(mut v, "folder_list_card", .Default, s.theme) { mut v =>
-        for i in 0..show_count {
-            let node = kids[i]
-            let bytes = s.disk.bytes(node)
-            let is_dir = s.disk.is_dir(node)
-            let path = s.disk.usual_path_of(node)
-            let (name, about) = folder_display(path, s.disk.name(node), s.home, s.app_names)
-            let key = "f_row_$i"
-            let frac = if parent_bytes == 0 { 0.0f32 } else { std.num.min(bytes.to_f64() / parent_bytes.to_f64(), 1.0).to_f32() }
-            let icon_sym = if is_dir { "folder.fill" } else { "doc.fill" }
-            let hover = ui.Color.with_alpha(pal.text, 0.05)
-            let row_st = v.style(ui.Style {
-                hover_bg: .Some(hover)
-                radius: 6.0
-                pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0, specified: true }
-            })
-            v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
-                if is_dir { v.on_click(.OpenFolder(node)) }
-                v.icon("${key}_ico", icon_sym, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { pt_size: 15.0 })
-                v.col("${key}_col", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                    v.row("${key}_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        v.text("${key}_n", name, text_style(mut v, 13.5, if is_dir { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, pal.text))
-                        v.rect("${key}_sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
-                        v.text("${key}_sz", size_text(bytes), text_style(mut v, 13.5, ui.FACE_SEMIBOLD, pal.text))
-                        v.text("${key}_pc", percent_text(bytes, parent_bytes), text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
-                    }
-                    progress_bar(mut v, "${key}_bar", frac, "$name: ${percent_text(bytes, parent_bytes)} de esta carpeta", s.theme)
-                    if about != "" { v.text("${key}_about", about, text_style(mut v, 11.5, ui.FACE_REGULAR, pal.muted)) }
-                    if s.show_explorer_paths { v.text_box("${key}_path", path, .Fill, .Hug, text_style(mut v, 11.0, ui.FACE_REGULAR, pal.muted)) }
-                }
-                if is_dir {
-                    button(mut v, "${key}_in", "Abrir", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .OpenFolder(node))
-                    v.describe_label("Abrir $name")
-                }
-                button(mut v, "${key}_fnd", "Finder", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .RevealNode(node))
-                v.describe_label("Mostrar en Finder: $name")
-            }
-        }
-        if loose_small > 0 {
-            let small_st = v.style(ui.Style {
-                pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 4.0, specified: true }
-            })
-            v.row("f_small", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: small_st }) { mut v =>
-                v.text("f_small_n", "Archivos pequeños (< 1 MB) en esta carpeta", text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted))
-                v.rect("f_small_sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
-                v.text("f_small_sz", size_text(loose_small), text_style(mut v, 12.5, ui.FACE_SEMIBOLD, pal.muted))
-                v.text("f_small_pc", percent_text(loose_small, parent_bytes), text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
-            }
-        }
-        if kids.len() > show_count {
-            v.rect("more_gap", ui.Box { w: .Fill, h: .Fixed(8.0) })
-            button(
-                mut v,
-                "more_btn",
-                "Mostrar más (${kids.len() - show_count} restantes)",
-                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true },
-                s.theme,
-                .ShowMoreExplorer,
-            )
-        }
+    let color = category_color(cat, s.theme)
+    if node == 0 {
+        draw_children(s, s.category_nodes(cat), s.breakdown.totals[cat.ix()], color, pal, mut v)
+    } else {
+        draw_children(s, s.disk.children_sorted(node), s.disk.bytes(node), color, pal, mut v)
     }
+}
+
+priv fn draw_children(s: AppState, kids: Vec<u32>, total: u64, color: ui.Color, pal: ui.Theme, mut v: ui.View<Msg>) {
+    let sum: u64 = 0
+    for k in kids { sum += s.disk.bytes(k) }
+    let small = total.saturating_sub(sum)
+    if kids.is_empty() && small == 0 {
+        empty_state(mut v, "checkmark.circle", "Aquí ya no queda nada", "Esta carpeta está vacía.", s.theme, .None)
+        return
+    }
+    let show_count = std.num.min(kids.len(), s.explorer_limit)
+    panel(mut v, "folder_list", s.theme) { mut v =>
+        v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            for i in 0..show_count {
+                let node = kids[i]
+                let (name, about) = folder_display(s.disk.usual_path_of(node), s.disk.name(node), s.home, s.app_names)
+                draw_item_row(s, "f_$i", node, name, about, share(s.disk.bytes(node), total), color, pal, mut v)
+            }
+            if small > 0 {
+                v.row("f_small", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 39.0, top: 0.0, right: 52.0, bottom: 0.0, specified: true } }) { mut v =>
+                    v.text("n", "Archivos pequeños (menos de 1 MB)", text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted))
+                    v.rect("sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
+                    v.text("b", size_text(small), text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted))
+                }
+            }
+        }
+        draw_more(s, kids.len(), show_count, mut v)
+    }
+}
+
+priv fn draw_more(s: AppState, total: u64, shown: u64, mut v: ui.View<Msg>) {
+    if total <= shown { return }
+    button(mut v, "more_btn", "Mostrar más (${total - shown} restantes)", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, s.theme, .ShowMoreExplorer)
 }
 
 priv fn draw_large_files_tab(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
     v.row("lf_filters", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
         for f in [LargeFileFilter.All, LargeFileFilter.Videos, LargeFileFilter.Installers, LargeFileFilter.Archives, LargeFileFilter.Images, LargeFileFilter.Other] {
             let active = s.large_filter == f
-            button(
-                mut v,
-                "lff_${f.label()}",
-                f.label(),
-                ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm },
-                s.theme,
-                .SetLargeFilter(f),
-            )
+            button(mut v, "lff_${f.label()}", f.label(), ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm }, s.theme, .SetLargeFilter(f))
             v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
         }
     }
-
     // Filtra ANTES de aplicar el límite de 300 para no dejar categorías vacías artificialmente (M8).
     let filtered = s.disk.large_files_filtered(LARGE_FILE_MIN, 300, s.large_filter)
-
     if filtered.is_empty() {
-        ui.kit.callout(mut v, "lf_none", .Info, "Sin archivos grandes en este filtro", "No hay archivos mayores de 100 MB que coincidan.", s.theme)
+        empty_state(mut v, "checkmark.circle", "Nada por aquí", "No hay archivos de más de 100 MB de este tipo.", s.theme, .None)
         return
     }
-
     let show_count = std.num.min(filtered.len(), s.explorer_limit)
-    let max_b = s.disk.bytes(filtered[0])
-    ui.kit.card_toned(mut v, "lf_card", .Default, s.theme) { mut v =>
-        for i in 0..show_count {
-            let node = filtered[i]
-            let bytes = s.disk.bytes(node)
-            let name = s.disk.name(node)
-            let parent_path = if s.show_explorer_paths { s.disk.usual_path_of(s.disk.parent(node)) }
-                else { human_location(s.disk, s.disk.parent(node), s.home, s.app_names) }
-            let key = "lf_row_$i"
-            let frac = if max_b == 0 { 0.0f32 } else { (bytes.to_f64() / max_b.to_f64()).to_f32() }
-            v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                v.icon("${key}_ico", "doc.fill", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { pt_size: 15.0 })
-                v.col("${key}_col", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                    v.row("${key}_t", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        v.text("${key}_n", name, text_style(mut v, 13.5, ui.FACE_SEMIBOLD, pal.text))
-                        v.rect("${key}_sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
-                        v.text("${key}_sz", size_text(bytes), text_style(mut v, 13.5, ui.FACE_SEMIBOLD, pal.text))
-                    }
-                    progress_bar(mut v, "${key}_bar", frac, "$name: ${size_text(bytes)}", s.theme)
-                    v.text("${key}_dir", parent_path, text_style(mut v, 11.5, ui.FACE_REGULAR, pal.muted))
-                }
-                button(mut v, "${key}_fnd", "Finder", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .RevealNode(node))
-                v.describe_label("Mostrar en Finder: $name")
+    let largest = s.disk.bytes(filtered[0])
+    panel(mut v, "lf_card", s.theme) { mut v =>
+        v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            for i in 0..show_count {
+                let node = filtered[i]
+                let color = if s.part_of(node) is .Some(p) { category_color(p.category, s.theme) } else { pal.accent }
+                let place = human_location(s.disk, s.disk.parent(node), s.home, s.app_names)
+                draw_item_row(s, "lf_$i", node, s.disk.name(node), place, share(s.disk.bytes(node), largest), color, pal, mut v)
             }
-            v.rect("${key}_gap", ui.Box { w: .Fill, h: .Fixed(5.0) })
         }
-        if filtered.len() > show_count {
-            button(
-                mut v,
-                "lf_more",
-                "Mostrar más (${filtered.len() - show_count} restantes)",
-                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true },
-                s.theme,
-                .ShowMoreExplorer,
-            )
-        }
+        draw_more(s, filtered.len(), show_count, mut v)
     }
-}
-
-priv fn crumb(s: AppState, node: u32) -> str {
-    if node == 0 { return s.disk.name(0) }
-    let (title, _) = folder_display(s.disk.usual_path_of(node), s.disk.name(node), s.home, s.app_names)
-    title
 }

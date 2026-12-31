@@ -33,14 +33,16 @@ En macOS, la categoría **"Datos del sistema"** de *Ajustes del Sistema → Alma
 - **Seguridad conservadora (cero sorpresas):**
   - Nunca se usa `rm -rf`; todo pasa por la Papelera de macOS.
   - Todo elemento ambiguo o compartido entre varias apps se conserva por defecto.
-  - Confirmación agrupada (resumen por categorías con rutas desplegables, no una pared de cientos de rutas) y registro local de lo movido para facilitar su restauración.
+  - Archivos y cachés: se marcan con casillas y se mueven con un clic, sin diálogo, porque se puede **Deshacer**. Desinstalar una app sí pide confirmación, con un resumen agrupado y rutas desplegables.
+  - Todo lo movido queda en un registro local.
+- **Aspecto «Grafito»:** gris y menta, en claro y oscuro según el modo del Mac (también si cambia con la app abierta). Tarjetas redondeadas, un color fijo por categoría y poco texto. El rojo se reserva para confirmar una desinstalación.
 - **Accesibilidad básica desde el inicio:** navegación por teclado, etiquetas para VoiceOver, buen contraste (tema claro/oscuro sincronizado con macOS) y tamaño mínimo de ventana (`960×640` pt).
 
 ---
 
 ## 3. Pantallas y flujos de usuario
 
-Ventana nativa macOS (`1120×740` pt, mínimo `960×640` pt) con tema automático claro/oscuro del sistema y barra lateral fija con **5 vistas** (las cuatro siguientes y **Historial**, §3.5) + botón **Reescanear**:
+Ventana nativa macOS (`1120×740` pt, mínimo `960×640` pt) con tema automático claro/oscuro del sistema y barra lateral fija con **5 vistas** (las cuatro siguientes y **Historial**, §3.5) y el espacio libre. **Reescanear** está en el Resumen y en el Explorador:
 
 ### 3.0. Pantalla inicial / Banner de permisos (antes de escanear)
 Si MacSweep detecta que no tiene *Acceso total al disco*:
@@ -50,28 +52,39 @@ Si MacSweep detecta que no tiene *Acceso total al disco*:
 - Durante y después del escaneo, MacSweep separa claramente **"carpetas que requieren tu permiso"** de **"carpetas reservadas por macOS"** (por ejemplo, subcarpetas exclusivas de `root` en `/private/var`), para que el aviso de permisos desaparezca de verdad cuando el usuario concede acceso.
 
 ### 3.1. Resumen (*"¿Dónde está mi espacio?"*)
+- **Cabecera:** el espacio libre en grande y una barra con todo el disco, un color por categoría. Al pasar el puntero se nombra cada tramo; al pulsarlo se abre en el Explorador.
 - **Contabilidad real del disco (dos niveles claros):**
   - **Nivel disco completo:** `Espacio usado = Volumen de datos (tu Mac) + macOS y volúmenes del sistema` (System, Preboot, Recovery — no atribuidos falsamente a permisos ni snapshots).
   - **Nivel volumen de datos (suma exacta = 100% del volumen Data):** tabla única de categorías **mutuamente excluyentes** (ver §4.3), donde cada byte cae exactamente en una sola categoría:
     1. **Aplicaciones**
-    2. **Archivos personales** (Documentos, Escritorio, Fotos, Vídeos, Música, Descargas)
+    2. **Tus archivos** (Documentos, Escritorio, Fotos, Vídeos, Música, Descargas y las demás carpetas visibles de tu carpeta personal, como `~/Developer`)
     3. **Datos y archivos de aplicaciones** (`~/Library`, `/Library`, contenedores y cachés — con sub-resaltado de cuánto corresponde a *"Cachés limpiables"*, mostrado como subconjunto, nunca sumado dos veces)
     4. **Otros usuarios y carpetas compartidas** (`/Users/<otros>`, `/Users/Shared`)
-    5. **Sistema y archivos técnicos** (`/private/var`, `~/Developer`, carpetas ocultas de herramientas, etc.)
+    5. **Sistema y archivos técnicos** (`/private/var`, carpetas ocultas de herramientas, etc.)
     6. **Papelera** (`~/.Trash`)
     7. **No hemos podido identificarlo** (`usado real del volumen Data − suma escaneada`, sin inventar la causa).
   - **Notas informativas (nunca sumadas como segmento):**
     - Si macOS reporta espacio purgable significativo: nota *"macOS indica que puede liberar hasta X GB automáticamente si hace falta"* (con detalle opcional).
     - Si existen instantáneas locales de Time Machine (`tmutil listlocalsnapshots /`): nota *"Hay N copias locales de Time Machine"* (sin inventar tamaños en GB).
     - Nota breve explicando que la cifra de "Datos del sistema" puede diferir de *Ajustes del Sistema* por la forma en que macOS agrupa archivos.
-- **Tarjeta "Qué ocupa más en Datos y sistema":** top 6–10 responsables concretos con barras proporcionales y descripción humana.
-- **Acceso rápido "Limpiar cachés seguras":** muestra *"Hasta X,X GB movibles a la Papelera"* y lleva a la vista de Limpieza.
+- **«En qué se va»:** las categorías con su tamaño, su porcentaje real de tus datos y su barra. Cada una abre el Explorador; la Papelera, el Historial.
+- **Limpieza rápida:** *"X,X GB para limpiar sin riesgo"* lleva a Limpieza con lo seguro ya marcado.
+- **«Archivos más pesados»:** los 5 mayores (más de 100 MB) que se pueden quitar, con casilla.
 
-### 3.2. Explorador de espacio (*"¿Qué ocupa más?"*) — Alcance v1 enfocado
-- En v1, orientado a **entender y localizar** sin riesgo de borrado accidental de archivos arbitrarios:
-  - **Pestaña "Por carpetas":** navegación con migas de pan (`Este Mac › Inicio › Biblioteca › Cachés`), lista virtualizada ordenada de mayor a menor con barras proporcionales, tamaño aproximado, etiqueta humana si se reconoce y botón **"Mostrar en Finder"**.
-  - **Pestaña "Archivos grandes":** listado de archivos pesados (`> 100 MB` / `> 500 MB`) filtrables por tipo (Vídeos, Instaladores `.dmg`/`.pkg`, Comprimidos, Imágenes, Otros) con botón **"Mostrar en Finder"**.
-  - *(Sin borrado arbitrario en el Explorador en v1; las acciones de limpieza y desinstalación viven en sus dos vistas seguras dedicadas).*
+### 3.2. Explorador
+- **«Carpetas»:** empieza en las categorías y se entra hasta cada carpeta, de mayor a menor, con botón **Atrás**, icono de Finder, nombre humano, barra y **"Mostrar en Finder"**. Las rutas, tras «Ver rutas».
+- **«Más grandes»:** archivos de más de 100 MB de todo el disco, filtrables por tipo.
+- **Qué se puede marcar** (`AppState.pick`; `safety.user_file_block` lo vuelve a comprobar antes de mover):
+  - **Casilla:** archivos y carpetas dentro de tu carpeta personal, y las cachés de §3.3.
+  - **Solo abrir:** Escritorio, Documentos, Descargas, Fotos, Vídeos, Música, Cachés… nunca se mueven enteras.
+  - **Candado con motivo:** lo de macOS y otras cuentas, `~/Library`, archivos ocultos, la fototeca, piezas internas de un paquete, lo que no se pudo leer entero y lo que contenga MacSweep. Las apps ofrecen **"Desinstalar…"**.
+  - Un análisis cancelado lo bloquea todo.
+
+### 3.2.1. Bandeja inferior (común a todas las secciones salvo Desinstalar)
+- Una sola selección, que se conserva al cambiar de sección. Marcar una carpeta absorbe lo marcado dentro: nada cuenta dos veces.
+- *"3 elementos · 19 GB / Al vaciar la Papelera: hasta 203 GB libres"* con **Quitar** y **Mover a la Papelera**.
+- Después: *"19 GB en la Papelera"* con **Deshacer** y **Abrir Papelera** (luego **Ya la vacié**), y los motivos de lo que no se pudo mover.
+- **Deshacer** devuelve el último movimiento. Comprueba que lo que hay en la Papelera es lo mismo (`dev`/`ino`) y nunca pisa algo con el mismo nombre (`renamex_np` con `RENAME_EXCL`). Necesita Acceso total al disco y no cubre las desinstalaciones.
 
 ### 3.3. Limpieza de cachés
 Lista **propia y conservadora** (no reutiliza `Kind.drains()` de `leech`, que incluía modelos de IA y `node_modules`):
@@ -85,7 +98,7 @@ Lista **propia y conservadora** (no reutiliza `Kind.drains()` de `leech`, que in
   - `Saved Application State` (explicando que solo guarda ventanas abiertas, no es caché pesada).
   - Papelera (botón directo *"Abrir Papelera en Finder"*).
 - **Excluidos explícitamente de limpieza automática en v1:** `CacheStorage` (puede guardar datos offline de apps web), `~/Library/Mobile Documents`, `SyncedPreferences`, `/Library/Caches` (salvo aviso "Mostrar en Finder"), modelos de IA y carpetas de desarrollo (`node_modules`, `target`, `DerivedData`).
-- **Ejecución transparente:** barra inferior con *"Seleccionado: hasta X,X GB (N elementos)"* → confirmación agrupada → progreso y resultado parcial honesto (ej. *"38 de 41 movidos a la Papelera · 3 omitidos porque la app estaba abierta"*) + aviso *"Falta un paso: vacía la Papelera"*.
+- **Ejecución:** desde la bandeja inferior (§3.2.1). Las cachés de apps abiertas se omiten y se dice cuáles.
 
 ### 3.4. Desinstalar aplicaciones (*App Cleaner*)
 Módulo seguro para eliminar una app y sus restos:
@@ -122,7 +135,7 @@ Módulo seguro para eliminar una app y sus restos:
       5. Registrar la operación en el historial local y mostrar *"Falta un paso: vacía la Papelera"*.
 
 ### 3.5. Historial
-Lo que MacSweep movió a la Papelera (leído de `history.jsonl` en el worker): fecha, nombre humano, tamaño y estado (en la Papelera, ya no está, o desconocido), con **"Mostrar en Finder"** solo para lo que sigue allí y una línea sobre cómo restaurar desde Finder. Sin restauración automática. Una línea dañada del registro se salta.
+Lo que MacSweep movió a la Papelera (leído de `history.jsonl` en el worker): fecha, nombre humano, tamaño y estado (en la Papelera, devuelto con «Deshacer», ya no está, o desconocido), con **"Mostrar en Finder"** solo para lo que sigue allí. Las rutas para restaurar a mano, tras «Ver rutas». Una línea dañada del registro se salta.
 
 ---
 
@@ -147,9 +160,11 @@ app-cleaner/
 │   ├── log.blood            # Registro local de elementos movidos a la Papelera
 │   ├── state.blood          # Estado puro de UI y máquinas de estado (permisos, escaneo, desinstalación)
 │   ├── ui_shell.blood       # Barra lateral, tema claro/oscuro, pantallas de permisos y confirmación
-│   ├── ui_overview.blood    # Vista Resumen (contabilidad real + top Datos del sistema)
-│   ├── ui_explorer.blood    # Vista Explorador (carpetas + archivos grandes, solo lectura + Finder)
+│   ├── ui_overview.blood    # Vista Resumen (espacio libre, categorías, archivos pesados)
+│   ├── ui_explorer.blood    # Vista Explorador (categorías, carpetas y archivos grandes)
 │   ├── ui_caches.blood      # Vista Limpieza de cachés conservadora
+│   ├── ui_tray.blood        # Bandeja inferior: selección, movimiento y Deshacer
+│   ├── ui_widgets.blood     # Tema «Grafito» y controles propios
 │   ├── ui_uninstaller.blood # Vista Desinstalador con modos Conservar / Eliminar todo
 │   ├── format.blood         # Formateo en español (GB/MB, porcentajes, textos humanos)
 │   └── *_tests.blood        # Tests unitarios (contabilidad, categorías, matcher, conservación, seguridad)
@@ -181,14 +196,14 @@ app-cleaner/
 - **Tabla única y ordenada de categorías del volumen Data** (primera coincidencia gana; **test obligatorio**: la suma de todas las categorías coincide exactamente con el total escaneado del volumen Data):
   1. `Papelera`: `~/.Trash`
   2. `Aplicaciones`: `/Applications`, `~/Applications`
-  3. `Archivos personales`: `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`, `~/Movies`, `~/Music`, `~/Public`, `~/Library/Mobile Documents`, `~/Library/CloudStorage`
+  3. `Tus archivos`: `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`, `~/Movies`, `~/Music`, `~/Public`, cualquier otra carpeta visible de `~`, `~/Library/Mobile Documents`, `~/Library/CloudStorage`
   4. `Datos y archivos de apps`: `~/Library/*`, `/Library/*` (sub-etiquetando aparte las cachés limpiables para mostrarlas como subconjunto en el Resumen sin doble conteo)
   5. `Otros usuarios`: `/Users/<otros>`, `/Users/Shared`
-  6. `Sistema y archivos técnicos`: todo lo demás bajo `/System/Volumes/Data` (`/private/var`, `~/Developer`, carpetas ocultas en `~`, `/opt`, `/usr/local`, etc.)
+  6. `Sistema y archivos técnicos`: todo lo demás bajo `/System/Volumes/Data` (`/private/var`, carpetas ocultas en `~`, `/opt`, `/usr/local`, etc.)
 
 ### 4.4. Nuevo módulo de seguridad y autorización (`safety.blood`)
 A diferencia de `leech/bulk.blood` (que bloquea `library`, `applications`, `.app`, carpetas con symlinks, carpetas sin `EntryId` y archivos `< 1 MB`), MacSweep implementa un **módulo de seguridad propio**:
-- **Plan inmutable de eliminación:** cada operación genera una lista inmutable de `{ruta, tipo, dev, ino, categoría, motivo}` antes de confirmar.
+- **Plan inmutable de eliminación:** cada operación genera una lista inmutable de `{ruta, tipo, dev, ino, ámbito, categoría, motivo}` antes de mover. El ámbito (cachés, archivos propios o desinstalación) decide qué rutas se autorizan.
 - **Deduplicación de rutas anidadas:** antes de ejecutar, eliminar cualquier ruta hija cuya carpeta padre ya esté en el plan (evita errores y evita que `Disk.remove` reste el espacio dos veces).
 - **Verificación puntual (`lstat`) para todo elemento** (incluidos archivos `< 1 MB` como `.plist` en `~/Library/Preferences`, que `BIG_FILE` no indexa en `Disk`).
 - **Validación de identidad y symlinks:**
@@ -249,6 +264,8 @@ A diferencia de `leech/bulk.blood` (que bloquea `library`, `applications`, `.app
 | **Fase 4 — Desinstalador (con acciones)** | Dos modos excluyentes (*Conservar mis ajustes y datos* vs *Eliminar todo*), cierre ordenado de apps con timeout, `launchctl bootout`, orden estricto `.app` → restos, manejo de apps de `root`/inmutables/desinstaladores oficiales y resultados parciales. | Tests automáticos de conservación pasando con app sandbox, app Electron y suite compartida; pruebas de fallo parcial. |
 | **Fase 5 — Pulido y empaquetado final** | Accesibilidad (VoiceOver, teclado, contraste), pulido visual en español, registro/historial navegable de elementos enviados a la Papelera y (opcional) detección de restos huérfanos. | `blood check`, `blood lint`, `blood test` 100% en verde y `MacSweep.app` empaquetado listo para usar. |
 
+**Rediseño «Grafito» (31 dic 2026):** nuevo aspecto, borrado desde el Resumen y el Explorador, bandeja común y Deshacer.
+
 **Estado de la Fase 5:** implementada. `blood check` correcto, `blood lint` sin hallazgos, 62/62 pruebas; app y zip generados (universal: arm64 con macOS 15.0 mínimo, x86_64 con macOS 13.0 mínimo; Intel sin probar en un equipo real; firma ad-hoc porque no existe el certificado local). Los restos huérfanos (opcional) no se han hecho.
 
 **Límites de accesibilidad de `pkg/ui` 0.0.28:** no hay botón por defecto ni foco inicial al abrir un diálogo (Return sin foco no hace nada); Tab solo recorre botones y campos; no se han usado globos de ayuda (las rutas están tras «Ver rutas» / «Ver detalles»); VoiceOver no se ha podido comprobar.
@@ -266,6 +283,7 @@ Solo se marca lo comprobado. «En vivo» = falta probarlo en la app abierta sobr
 - [ ] Toda limpieza y desinstalación usa exclusivamente la Papelera, actualiza el contador de Papelera y avisa claramente de que falta vaciarla para recuperar espacio. *(Contador, también con archivos pequeños, y avisos comprobados con pruebas e imágenes. Mover de verdad: en vivo.)*
 - [ ] El Desinstalador detecta apps de `root`, apps abiertas, `LaunchAgents` y `Group Containers` compartidos; en modo *"Conservar mis ajustes y datos"* preserva intactos tanto `Preferences` como configuraciones en `Application Support` y `Containers`. *(Comprobado con árboles temporales y sistema simulado. Finder, contraseña, cierre de apps y `launchctl` reales: en vivo.)*
 - [x] Pasa `blood check`, `blood lint` y toda la suite de `blood test`.
+- [ ] Marcar archivos, moverlos y deshacer en la ventana real. *(Reglas, cuentas y devolución en disco: pruebas. El ciclo completo en la app: en vivo.)*
 - [ ] Teclado y VoiceOver en la ventana real. *(Pruebas sin ventana: Return no confirma por defecto y Escape cancela. VoiceOver: en vivo.)*
 - [ ] El zip se abre en el segundo Mac. *(En vivo.)*
 - [x] Una copia configurada se actualiza sola desde una publicación firmada. *(Pruebas y ensayo real sin ventana con servidor local, en Apple Silicon y con el código Intel bajo Rosetta.)*
@@ -283,3 +301,4 @@ Solo se marca lo comprobado. «En vivo» = falta probarlo en la app abierta sobr
 5. **Apps propiedad de `root` en `/Applications`:** flujo automático mediante **Finder (Apple Events)** tras la confirmación del usuario, que dispara el diálogo nativo de Touch ID / contraseña de macOS y envía la app directo a la Papelera del usuario (validado en Fase 0, con respaldo *"Mostrar en Finder"* si se rechaza Automatización o hay flag `schg`/desinstalador oficial).
 6. **Uso y distribución (uso personal en 2 Macs):** firma local estable (certificado autofirmado en Llavero para no perder *Acceso total al disco* al recompilar en este Mac) y empaquetado `.app`/`.zip` sencillo para compartir con la segunda persona (con instrucción simple de desbloqueo de Gatekeeper, igual que `leech`, sin requerir cuenta de pago Apple Developer ID).
 7. **Actualizaciones:** botón manual con publicación estática firmada (no Sparkle ni `transfusion`, que exigen Homebrew o Developer ID).
+8. **Sin confirmación al mover archivos y cachés:** el diálogo se sustituye por **Deshacer**. Desinstalar sigue confirmando.

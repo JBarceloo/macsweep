@@ -184,6 +184,7 @@ priv fn sample_history() -> Vec<HistoryItem> {
         HistoryItem { ts: 3, when: "31 dic 2026, 10:12", source_path: "/Applications/Cuaderno de notas.app", trash_path: "$HOME/.Trash/Cuaderno de notas.app", bytes: 420 * MB, state: .InTrash }
         HistoryItem { ts: 2, when: "31 dic 2026, 10:12", source_path: "$HOME/Library/Caches/org.example.fotolab", trash_path: "$HOME/.Trash/org.example.fotolab", bytes: 1 * GB, state: .Gone }
         HistoryItem { ts: 1, when: "2 nov 2026, 18:40", source_path: "$HOME/Library/Preferences/org.example.cuaderno.plist", trash_path: "", bytes: 20_000, state: .Unknown }
+        HistoryItem { ts: 0, when: "2 nov 2026, 18:39", source_path: "$HOME/Movies/cumpleaños.mp4", trash_path: "", bytes: 3 * GB, state: .Restored }
     ]
 }
 
@@ -215,6 +216,35 @@ priv fn update_samples() -> Vec<(str, UpdateUi)> {
     ]
 }
 
+priv fn picked_state(theme: ui.tokens.Theme) -> AppState {
+    let st = base_state(theme)
+    for path in ["$HOME/Movies/vacaciones en la playa.mov", "$HOME/Downloads/Fotolab-4.2.dmg", "$HOME/Library/Caches/com.spotify.client"] {
+        if st.disk.find_by_usual_path(path) is .Some(node) { st.handle_msg(.ToggleItem(node)) }
+    }
+    st
+}
+
+/// Por el mismo camino que la app real: selección, plan y resultado.
+priv fn trashed_state(theme: ui.tokens.Theme, failed: bool) -> AppState {
+    let st = picked_state(theme)
+    let report = TrashReport {}
+    for node in st.selected_nodes() {
+        if failed && !report.moved.is_empty() {
+            report.failed_count += 1
+            report.failures.push(TrashFailure { path: st.disk.usual_path_of(node), reason: "Ha cambiado desde el análisis." })
+            continue
+        }
+        report.moved.push(MovedRecord { source_path: st.disk.usual_path_of(node), trash_path: "$HOME/.Trash/${st.disk.name(node)}", bytes: st.disk.bytes(node), node })
+        report.moved_count += 1
+        report.moved_bytes += st.disk.bytes(node)
+    }
+    st.trash_ui = .Moving
+    st.apply_done(.TrashCompleted { gen: st.scan_gen, report, volume: st.account.stats })
+    st.show_trash_details = failed
+    st.pending_jobs = []
+    st
+}
+
 pub fn scenes(theme: ui.tokens.Theme) -> Vec<(str, AppState)> {
     let out: Vec<(str, AppState)> = []
     let overview = base_state(theme)
@@ -236,12 +266,12 @@ pub fn scenes(theme: ui.tokens.Theme) -> Vec<(str, AppState)> {
     out.push(("resumen-parcial", move partial))
     let library = base_state(theme)
     library.section = .Explorer
-    if library.disk.find_by_usual_path("$HOME/Library") is .Some(node) { library.explorer_node = node }
+    if library.disk.find_by_usual_path("$HOME/Library") is .Some(node) { library.handle_msg(.OpenFolder(node)) }
     out.push(("explorador-biblioteca", move library))
     let routes = base_state(theme)
     routes.section = .Explorer
     routes.show_explorer_paths = true
-    if routes.disk.find_by_usual_path("$HOME/Library/Caches") is .Some(node) { routes.explorer_node = node }
+    if routes.disk.find_by_usual_path("$HOME/Library/Caches") is .Some(node) { routes.handle_msg(.OpenFolder(node)) }
     out.push(("explorador-rutas", move routes))
     for details in [false, true] {
         let hist = base_state(theme)
@@ -253,23 +283,31 @@ pub fn scenes(theme: ui.tokens.Theme) -> Vec<(str, AppState)> {
     let empty = base_state(theme)
     empty.section = .History
     out.push(("historial-vacio", move empty))
-    let cache_confirm = base_state(theme)
-    cache_confirm.section = .Caches
-    cache_confirm.handle_msg(.SelectAllSafeCaches)
-    cache_confirm.trash_ui = .Confirming {
-        gen: cache_confirm.scan_gen
-        plan: [
-            PlannedItem { path: "$HOME/Library/Caches/com.spotify.client", is_dir: true, bytes: 3 * GB, dev: 1, ino: 1, group: "Segura", reason: "Caché de Spotify" },
-            PlannedItem { path: "$HOME/Library/Caches/Google", is_dir: true, bytes: 2 * GB, dev: 1, ino: 2, group: "Segura", reason: "Caché de Google Chrome" },
-            PlannedItem { path: "$HOME/Library/Logs/Fotolab", is_dir: true, bytes: 180 * MB, dev: 1, ino: 3, group: "Segura", reason: "Registros de Fotolab" },
-        ]
-        safe_count: 3
-        safe_bytes: 5 * GB + 180 * MB
-        review_count: 0
-        review_bytes: 0
-        skipped_running: []
+    for c in [DiskCategory.Personal, DiskCategory.Apps, DiskCategory.AppData] {
+        let st = base_state(theme)
+        st.handle_msg(.OpenCategory(c))
+        out.push(("explorador-cat-${c.ix()}", move st))
     }
-    out.push(("limpieza-confirmar", move cache_confirm))
+    // Una selección mezclada, su paso a la Papelera y un fallo parcial.
+    let picked = picked_state(theme)
+    out.push(("seleccion-resumen", picked_state(theme)))
+    if picked.disk.find_by_usual_path("$HOME/Movies") is .Some(node) { picked.handle_msg(.OpenFolder(node)) }
+    picked.section = .Explorer
+    out.push(("seleccion-explorador", move picked))
+    out.push(("papelera", trashed_state(theme, false)))
+    out.push(("papelera-con-fallos", trashed_state(theme, true)))
+    let scanning = base_state(theme)
+    scanning.scanning = true
+    scanning.scan_done = false
+    out.push(("analizando", move scanning))
+    let gate = base_state(theme)
+    gate.permission = .Undecided
+    gate.has_fda = false
+    out.push(("permiso", move gate))
+    let tech = base_state(theme)
+    tech.show_tech_details = true
+    tech.notice = "Listo: ha vuelto a su sitio."
+    out.push(("resumen-detalles", move tech))
 
     out.push(("desinstalar-normal", uninstaller_state(theme, "Cuaderno de notas")))
     let keep = uninstaller_state(theme, "Cuaderno de notas")

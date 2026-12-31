@@ -4,14 +4,16 @@ Aplicación para macOS que explica en qué se va el espacio del disco, incluido 
 
 ## Qué hace
 
-- **Resumen:** una barra con el reparto de todo el disco por categorías y la lista de lo que más ocupa.
-- **Explorador:** carpetas y archivos grandes con nombres comprensibles. Solo mira y abre en Finder.
-- **Limpieza:** mueve cachés y registros a la Papelera, después de que lo confirmes.
-- **Desinstalar:** quita una app junto con sus restos, o conserva tus ajustes y datos.
+- **Resumen:** cuánto queda libre, en qué se va el resto y tus archivos más pesados, para marcarlos ahí mismo.
+- **Explorador:** entra en cada categoría y marca los archivos y carpetas que sobran. Lo que no conviene tocar lleva un candado con el motivo.
+- **Limpieza:** cachés y registros, separados entre lo seguro y lo que conviene mirar antes.
+- **Desinstalar:** quita una app junto con sus restos, o conserva tus ajustes y datos. Siempre pregunta antes.
 - **Historial:** lo que MacSweep ha movido a la Papelera y si sigue allí.
 - **Actualizar:** el botón junto al número de versión busca una versión nueva y la instala. Solo se conecta a internet cuando lo pulsas.
 
-MacSweep nunca borra definitivamente: todo pasa por la Papelera y el espacio se libera cuando la vacías. Para recuperar algo, abre la Papelera y arrástralo de vuelta a su carpeta original (la ruta aparece en Historial > «Ver detalles»).
+MacSweep nunca borra definitivamente: todo pasa por la Papelera y el espacio se libera cuando la vacías. Lo que marques se reúne en una barra inferior y se mueve con un clic, sin más preguntas, porque **Deshacer** lo devuelve a su sitio mientras siga en la Papelera (hace falta Acceso total al disco). Más tarde, o tras desinstalar una app, abre la Papelera y arrástralo a su carpeta original: la ruta aparece en Historial > «Ver rutas».
+
+Si sincronizas Escritorio y Documentos con iCloud, lo que quites de ahí desaparece también de tus otros dispositivos.
 
 ## Requisitos
 
@@ -117,4 +119,4 @@ Si macOS impide la sustitución, permite MacSweep en **Ajustes del Sistema > Pri
 
 El escáner de disco y el árbol de tamaños adaptan código de [Leech](https://github.com/cyriltovena/leech), de Cyril Tovena (licencia MIT, en [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt)). La app está escrita en [Blood](https://blood-lang.org); las licencias de Blood se incluyen dentro de `MacSweep.app`.
 
-MacSweep se ofrece tal cual, sin garantías. Revisa siempre lo que vas a mover antes de confirmar y conserva copias de seguridad.
+MacSweep se ofrece tal cual, sin garantías. Revisa siempre lo que has marcado antes de moverlo y conserva copias de seguridad.

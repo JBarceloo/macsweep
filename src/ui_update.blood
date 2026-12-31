@@ -89,7 +89,7 @@ priv fn draw_update_body(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
         .Ready(p) => {
             line(mut v, "up_title", "La versión ${p.version} está lista para instalar", 14.0, ui.FACE_SEMIBOLD, pal.text)
             if p.resets_permission {
-                ui.kit.callout(mut v, "up_perm", .Warn, "Tendrás que volver a dar el permiso", "Para macOS la versión nueva es otra app. Si tenías activado el Acceso total al disco: quita MacSweep de la lista en Ajustes del Sistema y añádelo de nuevo.", s.theme)
+                callout(mut v, "up_perm", .Warn, "Tendrás que volver a dar el permiso", "Para macOS la versión nueva es otra app. Si tenías activado el Acceso total al disco: quita MacSweep de la lista en Ajustes del Sistema y añádelo de nuevo.", s.theme)
             }
             line(mut v, "up_text", "MacSweep se cerrará y volverá a abrirse. La versión anterior quedará en la Papelera.", 13.0, ui.FACE_REGULAR, pal.muted)
             let block = s.update_block()

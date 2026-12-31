@@ -1,88 +1,69 @@
 /// Interfaz principal de MacSweep: stack raíz (para diálogos centrados sobre toda la ventana),
-/// barra lateral, puerta de permisos TCC, contenido con scroll independiente por vista y barra fija de Limpieza.
+/// barra lateral, puerta de permisos TCC, contenido con scroll propio y bandeja inferior.
 namespace macsweep
 
-pub const SIDEBAR_W: f32 = 220.0
-
-pub fn text_style(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
-    v.style(ui.Style {
-        color: .Some(color)
-        font: ui.Font { size_pt: size, face, explicit_face: true }
-    })
-}
+pub const SIDEBAR_W: f32 = 208.0
 
 pub fn draw_window(_win: WinId, s: AppState, mut v: ui.View<Msg>) {
     let pal = palette(s.theme)
-    let root_style = v.style(ui.Style { bg: .Some(pal.bg) })
-    // El diálogo modal vive en este stack raíz para cubrir los 1120×740 completos (fuera del scroll).
+    let root_style = v.style(ui.Style { gradient: .Some(ui.Gradient { from: pal.bg, to: tones(s.theme).bg_end, vertical: true }) })
+    // Los diálogos viven en este stack raíz para cubrir toda la ventana (fuera del scroll).
     v.stack("top", ui.Box { w: .Fill, h: .Fill, style: root_style }) { mut v =>
         v.row("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             draw_sidebar(s, pal, mut v)
-            ui.kit.divider_oriented(mut v, "sep", .Vertical, s.theme)
             draw_content_area(s, pal, mut v)
         }
-        draw_confirm_trash_dialog(s, pal, mut v)
         draw_uninstall_dialog(s, pal, mut v)
         draw_update_dialog(s, pal, mut v)
     }
 }
 
 priv fn draw_sidebar(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    let t = tones(s.theme)
     let side_style = v.style(ui.Style {
         bg: .Some(pal.surface)
-        pad: ui.Insets { left: 12.0, top: 48.0, right: 12.0, bottom: 16.0, specified: true }
+        pad: ui.Insets { left: 12.0, top: 50.0, right: 12.0, bottom: 14.0, specified: true }
     })
-    v.col("sidebar", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, gap: 6.0, style: side_style }) { mut v =>
-        v.text("brand", "MacSweep", text_style(mut v, 17.0, ui.FACE_BOLD, pal.text))
-        v.text("tagline", "Espacio y aplicaciones", text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
-        v.rect("brand_gap", ui.Box { w: .Fill, h: .Fixed(10.0) })
+    v.col("sidebar", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, gap: 3.0, style: side_style }) { mut v =>
+        v.row("brand", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center, pad: ui.Insets { left: 6.0, top: 0.0, right: 0.0, bottom: 14.0, specified: true } }) { mut v =>
+            let mark = v.style(ui.Style { bg: .Some(pal.accent), radius: 8.0 })
+            v.stack("mark", ui.Box { w: .Fixed(27.0), h: .Fixed(27.0), style: mark }) { mut v =>
+                v.system_symbol("s", "sparkles", 27.0, 14.0, 3, .Color { color: t.on_accent })
+            }
+            v.decorative()
+            v.text("name", "MacSweep", text_style(mut v, 16.0, ui.FACE_BOLD, pal.text))
+        }
 
         for sec in [Section.Overview, Section.Explorer, Section.Caches, Section.Uninstaller, Section.History] {
             let active = s.section == sec
-            let row_bg: Option<ui.Color> = if active { .Some(ui.Color.with_alpha(pal.accent, 0.16)) } else { .None }
-            let hover = ui.Color.with_alpha(pal.text, 0.06)
             let item_style = v.style(ui.Style {
-                bg: row_bg
-                hover_bg: .Some(hover)
-                radius: 8.0
-                pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true }
+                bg: if active { .Some(pal.accent) } else { .None }
+                hover_bg: .Some(if active { pal.accent } else { t.hover })
+                radius: 10.0
+                pad: ui.Insets.xy(10.0, 8.0)
             })
-            let fg = if active { pal.accent } else { pal.text }
-            let icon_st = v.style(ui.Style { color: .Some(fg) })
-            let txt_st = text_style(mut v, 13.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, fg)
+            let fg = if active { t.on_accent } else { pal.text }
             v.row("nav_${sec.label()}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: item_style }) { mut v =>
                 v.on_click(.SelectSection(sec))
                 v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
                 v.describe_label(sec.label())
-                v.icon_styled("ico_${sec.label()}", sec.symbol(), ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { pt_size: 15.0 }, icon_st)
-                v.text("lbl_${sec.label()}", sec.label(), txt_st)
+                v.system_symbol("ico", sec.symbol(), 18.0, 14.0, 2, .Color { color: if active { fg } else { pal.muted } })
+                v.text("lbl", sec.label(), text_style(mut v, 13.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, fg))
             }
         }
 
         v.rect("spacer", ui.Box { w: .Fill, h: .Fill })
-        ui.kit.divider_oriented(mut v, "side_div", .Horizontal, s.theme)
-        v.rect("foot_gap", ui.Box { w: .Fill, h: .Fixed(6.0) })
-
-        if s.scanning {
-            ui.kit.badge(mut v, "scan_badge", "Analizando…", .Neutral, s.theme)
-        } else if s.is_moving_trash() {
-            ui.kit.badge(mut v, "move_badge", "Moviendo…", .Warn, s.theme)
-        } else {
-            let perm_label = if s.has_fda { "Acceso total activo" } else { "Acceso parcial" }
-            let perm_tone = if s.has_fda { ui.kit.BadgeTone.Ok } else { ui.kit.BadgeTone.Warn }
-            ui.kit.badge(mut v, "fda_badge", perm_label, perm_tone, s.theme)
-        }
-
-        // Ocultar Reescanear mientras el usuario aún no ha decidido permisos (M1).
-        if s.permission != .Undecided {
-            button(
-                mut v,
-                "refresh_btn",
-                if s.scanning { "Analizando…" } else { "Reescanear" },
-                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true, disabled: s.scanning || s.is_moving_trash() },
-                s.theme,
-                .StartFullScan,
-            )
+        v.col("disk", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+            let vol = s.account.stats
+            if s.scanning {
+                badge(mut v, "state", "Analizando…", .Info, s.theme)
+            } else if s.permission != .Undecided && !s.has_fda {
+                badge(mut v, "state", "Acceso parcial", .Warn, s.theme)
+            }
+            if vol.is_valid() {
+                v.text("free", "${size_text(vol.container_free)} libres", text_style(mut v, 12.5, ui.FACE_SEMIBOLD, pal.text))
+                meter(mut v, "bar", .Fill, share(vol.container_used(), vol.container_total), pal.accent, "Disco usado: ${percent_text(vol.container_used(), vol.container_total)}", s.theme)
+            }
         }
         draw_version_footer(s, pal, mut v)
     }
@@ -91,35 +72,35 @@ priv fn draw_sidebar(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
 priv fn draw_content_area(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
     let scroll_key = match s.section {
         .Overview => "scroll_overview"
-        .Explorer => "scroll_exp_${s.explorer_node}"
+        .Explorer => "scroll_exp_${s.explorer_node}_${if s.explorer_category is .Some(c) { c.ix() + 1 } else { 0u64 }}_${if s.explorer_tab == .Folders { "c" } else { "g" }}"
         .Caches => "scroll_caches"
         .Uninstaller => "scroll_uninstaller"
         .History => "scroll_history"
     }
-    let pad_style = v.style(ui.Style {
-        pad: ui.Insets { left: 28.0, top: 28.0, right: 28.0, bottom: 28.0, specified: true }
-    })
-
     v.col("content_wrap", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if s.permission == .Undecided {
+            draw_permission_gate(s, pal, mut v)
+            return
+        }
+        v.col("top_area", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 12.0, specified: true } }) { mut v =>
+            match s.section {
+                .Overview => draw_overview_header(s, mut v)
+                .Explorer => draw_explorer_header(s, pal, mut v)
+                .Caches => draw_caches_header(s, mut v)
+                .Uninstaller => draw_uninstaller_header(s, mut v)
+                .History => draw_history_header(s, mut v)
+            }
+            if s.notice != "" { notice_bar(mut v, s.notice, s.theme) }
+        }
         // El desinstalador no comparte scroll: lista y detalle se desplazan por separado.
-        if s.permission != .Undecided && s.section == .Uninstaller {
-            v.col("un_page", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: pad_style }) { mut v =>
-                if s.notice != "" {
-                    ui.kit.toast(mut v, "notice", .Info, s.notice, "Cerrar", s.theme, .Some(.DismissNotice))
-                }
+        if s.section == .Uninstaller {
+            v.col("un_page", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 18.0, specified: true } }) { mut v =>
                 draw_uninstaller(s, pal, mut v)
             }
             return
         }
         v.scroll(scroll_key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.col("main_col", ui.Box { w: .Fill, h: .Hug, gap: 16.0, style: pad_style }) { mut v =>
-                if s.permission == .Undecided {
-                    draw_permission_gate(s, pal, mut v)
-                    return
-                }
-                if s.notice != "" {
-                    ui.kit.toast(mut v, "notice", .Info, s.notice, "Cerrar", s.theme, .Some(.DismissNotice))
-                }
+            v.col("main_col", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets { left: 24.0, top: 2.0, right: 24.0, bottom: 20.0, specified: true } }) { mut v =>
                 match s.section {
                     .Overview => draw_overview(s, pal, mut v)
                     .Explorer => draw_explorer(s, pal, mut v)
@@ -129,37 +110,29 @@ priv fn draw_content_area(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
                 }
             }
         }
-        // Barra inferior fija fuera del scroll en Limpieza de cachés (M7).
-        if s.permission != .Undecided && s.section == .Caches && s.scan_done && !s.disk.cancelled && !s.breakdown.cache_candidates.is_empty() {
-            draw_caches_bottom_bar(s, pal, mut v)
-        }
+        draw_tray(s, pal, mut v)
     }
 }
 
 priv fn draw_permission_gate(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
-    v.text("perm_title", "Antes de analizar tu Mac", text_style(mut v, 24.0, ui.FACE_BOLD, pal.text))
-    v.text(
-        "perm_sub",
-        "Para explicarte exactamente qué ocupa «Datos del sistema» sin que macOS te muestre múltiples avisos seguidos, MacSweep necesita Acceso total al disco.",
-        text_style(mut v, 14.0, ui.FACE_REGULAR, pal.muted),
-    )
-
-    ui.kit.card_titled(
-        mut v,
-        "perm_card",
-        "Acceso total al disco (recomendado)",
-        "Solo leemos tamaños y estructura. Nunca borramos nada sin tu confirmación y todo pasa siempre por la Papelera.",
-        .Elevated,
-        s.theme,
-    ) { mut v =>
-        v.row("perm_actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-            button(mut v, "open_fda", "Dar acceso completo", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, s.theme, .OpenFdaSettings)
-            button(mut v, "recheck_fda", "Comprobar permiso", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, s.theme, .RequestRefresh)
-            button(mut v, "partial_mode", "Hacer análisis parcial", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, s.theme, .UsePartialMode)
+    v.col("gate", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(32.0) }) { mut v =>
+        let t = tones(s.theme)
+        let st = v.style(ui.Style {
+            gradient: .Some(ui.Gradient { from: t.hero_from, to: t.hero_to, vertical: false })
+            radius: 22.0
+            pad: ui.Insets.all(28.0)
+        })
+        v.col("perm_card", ui.Box { w: .Fill, max_w: 560.0, h: .Hug, gap: 12.0, style: st }) { mut v =>
+            paragraph(mut v, "perm_title", "Antes de analizar tu Mac", 24.0, ui.FACE_BOLD, pal.text)
+            v.describe_heading()
+            paragraph(mut v, "perm_sub", "Con Acceso total al disco, MacSweep puede enseñarte qué ocupa cada cosa sin que macOS te pregunte carpeta por carpeta.", 14.0, ui.FACE_REGULAR, pal.text)
+            paragraph(mut v, "perm_safe", "Solo miramos tamaños y nombres. Nada se borra solo, y lo que quites va siempre a la Papelera.", 13.0, ui.FACE_REGULAR, pal.text)
+            v.row("perm_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                button(mut v, "open_fda", "Dar acceso completo", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, s.theme, .OpenFdaSettings)
+                button(mut v, "recheck_fda", "Comprobar permiso", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, s.theme, .RequestRefresh)
+                button(mut v, "partial_mode", "Análisis parcial", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, s.theme, .UsePartialMode)
+            }
+            if s.notice != "" { callout(mut v, "perm_notice", .Info, "", s.notice, s.theme) }
         }
-    }
-
-    if s.notice != "" {
-        ui.kit.callout(mut v, "perm_notice", .Info, "Siguiente paso", s.notice, s.theme)
     }
 }

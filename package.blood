@@ -15,6 +15,7 @@ Package {
             "macsweep_volume_stats"
             "macsweep_trash_path"
             "macsweep_trash_via_finder"
+            "macsweep_restore_item"
             "macsweep_reveal_path"
             "macsweep_open_trash"
             "macsweep_append_log_line"

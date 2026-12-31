@@ -1,77 +1,106 @@
-/// Vista 1: Resumen ("¿Dónde está mi espacio?") con contabilidad real del volumen Data
-/// y desglose comprensible de Datos del sistema.
+/// Vista 1: Resumen. Cuánto queda libre, en qué se va el resto y qué se puede quitar ya.
 namespace macsweep
 
-pub fn draw_overview(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
-    v.row("ov_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
-        v.col("ov_titles", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-            v.text("ov_title", "¿Dónde está mi espacio?", text_style(mut v, 24.0, ui.FACE_BOLD, pal.text))
-            v.describe_heading()
-            v.text("ov_sub", "Qué ocupa tu disco, en palabras normales.", text_style(mut v, 13.5, ui.FACE_REGULAR, pal.muted))
-        }
-        if s.scanning {
-            button(mut v, "cancel_scan", "Cancelar", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .CancelScan)
-        }
+pub fn draw_overview_header(s: AppState, mut v: ui.View<Msg>) {
+    let sub = if s.scanning { "Analizando tu disco…" }
+        else if s.scan_done { "Pulsa cualquier parte para ver qué hay dentro." }
+        else { "Analiza el disco para saberlo." }
+    page_header(mut v, "¿Dónde está mi espacio?", sub, false, s.theme) { mut v =>
+        draw_scan_button(s, mut v)
     }
+}
 
+/// «Reescanear» o, mientras se analiza, «Cancelar».
+pub fn draw_scan_button(s: AppState, mut v: ui.View<Msg>) {
     if s.scanning {
-        ui.kit.card_titled(
-            mut v,
-            "scan_live",
-            "Analizando el disco…",
-            "${s.disk.files} archivos analizados · ${size_text(s.disk.bytes(0))} contabilizados hasta ahora",
-            .Elevated,
-            s.theme,
-        ) { mut v =>
-            let denom = if s.account.data_used() > 0 { s.account.data_used() } else { 1 }
-            let pct = std.num.min(s.disk.bytes(0).to_f64() / denom.to_f64(), 0.98).to_f32()
-            progress_bar(mut v, "scan_bar", pct, "Avance del análisis", s.theme)
+        button(mut v, "cancel_scan", "Cancelar", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .CancelScan)
+    } else {
+        button(mut v, "refresh_btn", if s.scan_done { "Reescanear" } else { "Analizar" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.is_moving_trash() }, s.theme, .StartFullScan)
+    }
+}
+
+pub fn draw_overview(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    draw_hero(s, pal, mut v)
+    draw_access_card(s, pal, mut v)
+    if s.scanning { draw_scan_progress(s, pal, mut v) }
+    if s.scan_done {
+        let cols: [ui.GridTrack; 2] = [.Fr { n: 1.3 }, .Fr { n: 1.0 }]
+        v.grid("ov_grid", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, cols) { mut v =>
+            draw_categories(s, pal, mut v)
+            v.col("ov_right", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                draw_quick_clean(s, mut v)
+                draw_heavy_files(s, pal, mut v)
+            }
         }
     }
+    draw_tech_details(s, pal, mut v)
+}
 
-    draw_storage_card(s, pal, mut v)
-    draw_access_card(s, pal, mut v)
-
-    if s.scan_done {
-        draw_top_system_card(s, pal, mut v)
-        draw_quick_clean_card(s, pal, mut v)
-        draw_categories_card(s, pal, mut v)
+pub fn draw_scan_progress(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    panel_titled(mut v, "scan_live", "Analizando el disco…", s.theme) { mut v =>
+        let used = std.num.max(s.account.data_used(), 1)
+        progress_bar(mut v, "scan_bar", std.num.min(share(s.disk.bytes(0), used), 0.98), "Avance del análisis", s.theme)
+        v.text("scan_txt", "${s.disk.files} archivos · ${size_text(s.disk.bytes(0))} hasta ahora", text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted))
     }
-
-    draw_tech_details_section(s, pal, mut v)
 }
 
-priv struct LegendEntry {
-    label: str
-    bytes: u64
-    color: ui.Color
-}
-
-priv fn legend_entries(s: AppState, pal: ui.Theme) -> Vec<LegendEntry> {
+/// Lo primero que se ve: lo que queda libre y una sola barra con todo el disco.
+priv fn draw_hero(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
     let vol = s.account.stats
-    let out: Vec<LegendEntry> = []
+    if !vol.is_valid() {
+        callout(mut v, "vol_err", .Warn, "Sin datos del disco", "No se pudo leer el espacio del disco desde macOS.", s.theme)
+        return
+    }
+    let segments: Vec<StorageSegment> = []
     if s.scan_done {
         for c in ALL_CATEGORIES {
-            let label = match c {
-                .Apps => "Aplicaciones"
-                .Personal => "Tus archivos"
-                .AppData => "Datos de apps"
-                .OtherUsers => "Otros usuarios"
-                .SystemTech => "Sistema y técnicos"
-                .Trash => "Papelera"
-            }
-            let bytes = s.breakdown.totals[c.ix()]
-            if bytes > 0 { out.push(LegendEntry { label, bytes, color: category_color(c, s.theme) }) }
+            segments.push(StorageSegment { label: c.label(), bytes: s.breakdown.totals[c.ix()], color: category_color(c, s.theme), open: .Some(.OpenCategory(c)) })
         }
+        segments.push(StorageSegment { label: "Sin identificar", bytes: s.account.unexplained_data(), color: unknown_color(s.theme), open: .None })
     } else {
-        out.push(LegendEntry { label: "Tus apps y archivos", bytes: vol.data_used, color: accent_fill(s.theme) })
+        segments.push(StorageSegment { label: "Tus datos", bytes: vol.data_used, color: pal.accent, open: .None })
     }
-    out.push(LegendEntry { label: "macOS", bytes: vol.system_volumes_used(), color: macos_color(s.theme) })
-    if s.scan_done && s.account.unexplained_data() >= 50_000_000 {
-        out.push(LegendEntry { label: "Sin identificar", bytes: s.account.unexplained_data(), color: unknown_color(s.theme) })
+    segments.push(StorageSegment { label: "macOS", bytes: vol.system_volumes_used(), color: macos_color(s.theme), open: .None })
+    let spoken = "Almacenamiento de ${size_text(vol.container_total)}."
+    for g in segments {
+        if g.bytes > 0 { spoken.push(" ${g.label}: ${size_text(g.bytes)}.") }
     }
-    out.push(LegendEntry { label: "Libre", bytes: vol.container_free, color: ui.Color.with_alpha(pal.subtle, 0.22) })
-    out
+    spoken.push(" Libre: ${size_text(vol.container_free)}.")
+
+    let t = tones(s.theme)
+    let st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: t.hero_from, to: t.hero_to, vertical: false })
+        radius: 18.0
+        pad: ui.Insets { left: 20.0, top: 16.0, right: 20.0, bottom: 14.0, specified: true }
+    })
+    v.col("hero", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: st }) { mut v =>
+        v.row("hero_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }) { mut v =>
+            v.text("free", size_text(vol.container_free), text_style(mut v, 40.0, ui.FACE_BOLD, pal.text))
+            v.col("free_l", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 7.0, specified: true } }) { mut v =>
+                v.text("t", "libres", text_style(mut v, 15.0, ui.FACE_MEDIUM, pal.text))
+            }
+            v.rect("sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
+            v.col("used_l", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 7.0, specified: true } }) { mut v =>
+                v.text("t", "${size_text(vol.container_used())} usados de ${size_text(vol.container_total)}", text_style(mut v, 13.0, ui.FACE_REGULAR, pal.text))
+            }
+        }
+        let over = storage_bar(mut v, "disk_bar", segments, vol.container_total, spoken, s.theme)
+        // Bajo el puntero, el nombre del tramo; si no, el reparto entre lo tuyo y macOS.
+        v.row("hero_foot", ui.Box { w: .Fill, h: .Fixed(18.0), gap: 7.0, align: .Center }) { mut v =>
+            if over is .Some(i) {
+                swatch(mut v, "sw", segments[i].color)
+                v.text("name", segments[i].label, text_style(mut v, 12.5, ui.FACE_SEMIBOLD, pal.text))
+                v.text("size", size_text(segments[i].bytes), text_style(mut v, 12.5, ui.FACE_REGULAR, pal.text))
+            } else {
+                v.text("mine", "Tus datos", text_style(mut v, 12.5, ui.FACE_REGULAR, pal.text))
+                v.text("mine_v", size_text(vol.data_used), text_style(mut v, 12.5, ui.FACE_SEMIBOLD, pal.text))
+                v.rect("gap", ui.Box { w: .Fixed(10.0), h: .Fixed(1.0) })
+                swatch(mut v, "mac_sw", macos_color(s.theme))
+                v.text("mac", "macOS", text_style(mut v, 12.5, ui.FACE_REGULAR, pal.text))
+                v.text("mac_v", size_text(vol.system_volumes_used()), text_style(mut v, 12.5, ui.FACE_SEMIBOLD, pal.text))
+            }
+        }
+    }
 }
 
 priv fn swatch(mut v: ui.View<Msg>, key: str, color: ui.Color) {
@@ -80,51 +109,82 @@ priv fn swatch(mut v: ui.View<Msg>, key: str, color: ui.Color) {
     v.decorative()
 }
 
-/// Lo primero que se ve: una sola barra con todo el disco y su leyenda.
-priv fn draw_storage_card(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
-    let vol = s.account.stats
-    if !vol.is_valid() {
-        ui.kit.callout(mut v, "vol_err", .Warn, "Sin datos del disco", "No se pudo leer el espacio del disco desde macOS.", s.theme)
-        return
-    }
-    let total = vol.container_total
-    let entries = legend_entries(s, pal)
-    let segments: Vec<StorageSegment> = []
-    let spoken = "Almacenamiento de ${size_text(total)}."
-    for e in entries {
-        spoken.push(" ${e.label}: ${size_text(e.bytes)}.")
-        // El espacio libre es el hueco gris del final de la barra.
-        if e.label != "Libre" { segments.push(StorageSegment { label: e.label.clone(), bytes: e.bytes, color: e.color }) }
-    }
-
-    ui.kit.card_toned(mut v, "disk_card", .Default, s.theme) { mut v =>
-        v.col("disk_c", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-            v.row("disk_h", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.text("disk_used", "${size_text(vol.container_used())} usados de ${size_text(total)}", text_style(mut v, 16.0, ui.FACE_SEMIBOLD, pal.text))
-                v.rect("disk_sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
-                v.text("disk_free", "${size_text(vol.container_free)} libres", text_style(mut v, 13.5, ui.FACE_REGULAR, pal.muted))
+/// Fila de categoría: icono, nombre, tamaño, porcentaje de tus datos y su barra.
+priv fn category_row(s: AppState, key: str, symbol: str, color: ui.Color, label: str, bytes: u64, pal: ui.Theme, mut v: ui.View<Msg>, move open: Option<Msg>) {
+    let total = std.num.max(s.account.data_used(), s.breakdown.scanned_total)
+    let st = v.style(ui.Style {
+        hover_bg: if open is .Some(_) { .Some(tones(s.theme).hover) } else { .None }
+        radius: 11.0
+        pad: ui.Insets.xy(5.0, 7.0)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 11.0, align: .Center, style: st }) { mut v =>
+        if move open is .Some(msg) { v.on_click(move msg) }
+        v.describe_label("$label: ${size_text(bytes)}, ${percent_text(bytes, total)} de tus datos")
+        tile(mut v, "tile", symbol, color, 30.0)
+        v.col("c", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                v.text("l", label, text_style(mut v, 13.5, ui.FACE_MEDIUM, pal.text))
+                v.rect("sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
+                v.text("b", size_text(bytes), text_style(mut v, 13.5, ui.FACE_SEMIBOLD, pal.text))
+                right_text(mut v, "p", percent_text(bytes, total), 42.0, 12.0, ui.FACE_REGULAR, pal.muted)
             }
-            storage_bar(mut v, "disk_bar", segments, total, spoken, s.theme)
-            let rows = (entries.len() + 2) / 3
-            for r in 0..rows {
-                v.row("leg_$r", ui.Box { w: .Fill, h: .Hug, gap: 18.0 }) { mut v =>
-                    for k in 0..3 {
-                        let i = r * 3 + k
-                        v.col("leg_${r}_$k", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                            if i < entries.len() {
-                                let e = entries[i]
-                                v.row("leg_i", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                                    swatch(mut v, "leg_sw", e.color)
-                                    v.text("leg_l", e.label, text_style(mut v, 12.5, ui.FACE_REGULAR, pal.text))
-                                    v.rect("leg_sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
-                                    v.text("leg_v", size_text(e.bytes), text_style(mut v, 12.5, ui.FACE_SEMIBOLD, pal.text))
-                                }
-                            }
-                        }
+            meter(mut v, "m", .Fill, share(bytes, total), color, "${percent_text(bytes, total)} de tus datos", s.theme)
+        }
+    }
+}
+
+/// Lista de categorías. La comparten el Resumen y la raíz del Explorador.
+pub fn draw_categories(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    panel_titled(mut v, "cat_card", "En qué se va", s.theme) { mut v =>
+        v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            for c in ALL_CATEGORIES {
+                let bytes = s.breakdown.totals[c.ix()]
+                if bytes == 0 { continue }
+                category_row(s, "cat_${c.ix()}", category_symbol(c), category_color(c, s.theme), c.label(), bytes, pal, mut v, .Some(.OpenCategory(c)))
+            }
+            let unknown = s.account.unexplained_data()
+            if unknown >= 50_000_000 {
+                category_row(s, "cat_unknown", "questionmark", unknown_color(s.theme), "Sin identificar", unknown, pal, mut v, .None)
+            }
+        }
+    }
+}
+
+priv fn draw_quick_clean(s: AppState, mut v: ui.View<Msg>) {
+    let bytes = s.breakdown.safe_caches_bytes
+    if bytes == 0 || s.disk.cancelled { return }
+    let pal = palette(s.theme)
+    let ink = tones(s.theme).on_accent
+    let st = v.style(ui.Style { bg: .Some(pal.accent), radius: 16.0, pad: ui.Insets.all(16.0) })
+    v.col("quick_clean", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st }) { mut v =>
+        v.text("qc_n", size_text(bytes), text_style(mut v, 26.0, ui.FACE_BOLD, ink))
+        v.text("qc_t", "para limpiar sin riesgo", text_style(mut v, 13.5, ui.FACE_MEDIUM, ink))
+        v.rect("qc_gap", ui.Box { w: .Fill, h: .Fixed(8.0) })
+        capsule(mut v, "qc_go", "Revisar y limpiar", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true, disabled: s.is_moving_trash() }, ink, pal.accent, s.theme, .QuickCleanSafe)
+    }
+}
+
+priv fn draw_heavy_files(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    if s.heavy_files.is_empty() { return }
+    panel_titled(mut v, "heavy", "Archivos más pesados", s.theme) { mut v =>
+        v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            for i in 0..s.heavy_files.len() {
+                let node = s.heavy_files[i]
+                let name = s.disk.name(node)
+                let covered = s.is_covered(node)
+                v.row("h_$i", ui.Box { w: .Fill, h: .Fixed(44.0), gap: 6.0, align: .Center, style: row_style(covered, s.theme, mut v) }) { mut v =>
+                    v.on_click(.ToggleItem(node))
+                    draw_pick(s, node, name, mut v)
+                    v.col("c", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("n", ui.tokens.fit(name, 22, .Middle), text_style(mut v, 13.0, ui.FACE_MEDIUM, pal.text))
+                        let place = human_location(s.disk, s.disk.parent(node), s.home, s.app_names)
+                        v.text("p", ui.tokens.fit(place, 26, .Middle), text_style(mut v, 11.5, ui.FACE_REGULAR, pal.muted))
                     }
+                    v.text("b", size_text(s.disk.bytes(node)), text_style(mut v, 13.0, ui.FACE_SEMIBOLD, pal.text))
                 }
             }
         }
+        button(mut v, "all", "Ver todos los grandes", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, fill: true }, s.theme, .OpenLargeFiles)
     }
 }
 
@@ -142,147 +202,45 @@ priv fn draw_access_card(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
 
     let title = if large { "Hay ${size_text(unknown)} que no hemos podido identificar" }
         else { "Análisis parcial: faltan permisos" }
-    let detail = if large {
-        "Suelen ser carpetas que macOS no deja leer, copias de seguridad temporales de Time Machine y datos internos del disco. No significa que sobre nada."
+    let detail = if !s.has_fda {
+        "Con Acceso total al disco podremos ver bastante más, y podrás deshacer lo que muevas."
     } else {
-        "MacSweep no ha podido ver todas las carpetas, así que algunas cifras se quedan cortas."
+        "Suelen ser carpetas que macOS no deja leer o copias de Time Machine. No significa que sobre nada."
     }
-    ui.kit.card_toned(mut v, "tcc_banner", .Subtle, s.theme) { mut v =>
-        v.col("tcc_txt", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-            v.text_box("tcc_h", title, .Fill, .Hug, text_style(mut v, 14.0, ui.FACE_SEMIBOLD, pal.text))
-            v.text_box("tcc_d", detail, .Fill, .Hug, text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted))
+    panel(mut v, "tcc_banner", s.theme) { mut v =>
+        v.row("tcc_r", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.col("tcc_txt", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                paragraph(mut v, "tcc_h", title, 13.5, ui.FACE_SEMIBOLD, pal.text)
+                paragraph(mut v, "tcc_d", detail, 12.5, ui.FACE_REGULAR, pal.muted)
+            }
             if !s.has_fda {
-                v.text_box("tcc_p", "Con «Acceso total al disco» podremos ver bastante más. Actívalo y pulsa «Comprobar permiso».", .Fill, .Hug, text_style(mut v, 12.5, ui.FACE_REGULAR, pal.text))
-                v.row("tcc_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                    button(mut v, "tcc_open", "Dar acceso completo", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, s.theme, .OpenFdaSettings)
-                    button(mut v, "tcc_check", "Comprobar permiso", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .RequestRefresh)
-                }
+                button(mut v, "tcc_check", "Comprobar permiso", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .RequestRefresh)
+                button(mut v, "tcc_open", "Dar acceso", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, s.theme, .OpenFdaSettings)
             }
         }
     }
 }
 
-priv fn draw_top_system_card(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
-    if s.breakdown.top_system_items.is_empty() { return }
-    let max_bytes = s.breakdown.top_system_items[0].bytes
-    ui.kit.card_toned(mut v, "top_sys_card", .Default, s.theme) { mut v =>
-        v.col("top_c", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-            v.text("top_h", "Qué ocupa más en Datos y sistema", text_style(mut v, 16.0, ui.FACE_SEMIBOLD, pal.text))
-            v.describe_heading()
-            v.text_box("top_s", "Gran parte es lo que macOS agrupa como «Datos del sistema»: cachés, datos internos de las apps y archivos del propio sistema.", .Fill, .Hug, text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted))
-            for idx in 0..s.breakdown.top_system_items.len() {
-                let item = s.breakdown.top_system_items[idx]
-                let key = "top_$idx"
-                let frac = if max_bytes == 0 { 0.0f32 } else { (item.bytes.to_f64() / max_bytes.to_f64()).to_f32() }
-                v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                    v.col("${key}_c", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                        v.row("${key}_h", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                            v.text("${key}_t", item.title, text_style(mut v, 13.5, ui.FACE_SEMIBOLD, pal.text))
-                            v.rect("${key}_sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
-                            v.text("${key}_b", size_text(item.bytes), text_style(mut v, 13.5, ui.FACE_SEMIBOLD, pal.text))
-                        }
-                        progress_bar(mut v, "${key}_p", frac, "${item.title}: ${size_text(item.bytes)}", s.theme)
-                        v.text("${key}_e", item.explanation, text_style(mut v, 11.5, ui.FACE_REGULAR, pal.muted))
-                    }
-                    button(mut v, "${key}_exp", "Explorar", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .GoToFolderFromOverview(item.node))
-                    v.describe_label("Explorar ${item.title}")
-                    button(mut v, "${key}_fnd", "Finder", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .RevealNode(item.node))
-                    v.describe_label("Mostrar en Finder: ${item.title}")
-                }
-            }
-        }
-    }
-}
-
-priv fn draw_quick_clean_card(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
-    let safe_bytes = s.breakdown.safe_caches_bytes
-    ui.kit.card_toned(mut v, "quick_clean", .Elevated, s.theme) { mut v =>
-        v.row("qc_row", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
-            v.col("qc_txt", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                let title = if s.disk.cancelled {
-                    "Análisis cancelado: reescanea para limpiar cachés"
-                } else if safe_bytes > 0 {
-                    "Limpieza rápida segura: hasta ${size_text(safe_bytes)}"
-                } else {
-                    "Sin cachés grandes pendientes"
-                }
-                v.text("qc_h", title, text_style(mut v, 15.0, ui.FACE_SEMIBOLD, pal.text))
-                v.text(
-                    "qc_d",
-                    "Solo archivos temporales verificados que las apps regeneran solas. Se mueven a la Papelera tras tu confirmación.",
-                    text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted),
-                )
-            }
-            if safe_bytes > 0 && !s.disk.cancelled {
-                button(mut v, "qc_go", "Revisar limpieza", ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: s.is_moving_trash() }, s.theme, .QuickCleanSafe)
-            }
-            button(mut v, "qc_trash", "Abrir Papelera", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, s.theme, .OpenTrash)
-        }
-    }
-}
-
-/// Qué hay detrás de cada color de la barra.
-priv fn draw_categories_card(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
-    let data_total = if s.account.data_used() > 0 { s.account.data_used() } else { s.breakdown.scanned_total }
-    ui.kit.card_toned(mut v, "cat_card", .Default, s.theme) { mut v =>
-        v.col("cat_c", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-            v.text("cat_h", "Qué incluye cada color", text_style(mut v, 16.0, ui.FACE_SEMIBOLD, pal.text))
-            v.describe_heading()
-            v.text_box("cat_s", "Cada archivo cuenta una sola vez. Las cifras pueden diferir de Ajustes de macOS porque agrupa de otra forma.", .Fill, .Hug, text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted))
-            for c in ALL_CATEGORIES {
-                let bytes = s.breakdown.totals[c.ix()]
-                if bytes == 0 && c != .Trash { continue }
-                let key = "cat_${c.ix()}"
-                v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    swatch(mut v, "${key}_sw", category_color(c, s.theme))
-                    v.col("${key}_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                        v.row("${key}_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                            v.text("${key}_lbl", c.label(), text_style(mut v, 13.5, ui.FACE_SEMIBOLD, pal.text))
-                            if c == .AppData && s.breakdown.safe_caches_bytes > 0 {
-                                ui.kit.badge(mut v, "${key}_sub", "Incluye hasta ${size_text(s.breakdown.safe_caches_bytes)} limpiables", .Neutral, s.theme)
-                            }
-                        }
-                        v.text("${key}_desc", c.description(), text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
-                    }
-                    v.text("${key}_val", size_text(bytes), text_style(mut v, 13.5, ui.FACE_SEMIBOLD, pal.text))
-                    v.text("${key}_pct", percent_text(bytes, data_total), text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
-                }
-            }
-            let over = s.account.overcounted_data()
-            if over >= 50_000_000 {
-                v.text_box("cat_over", "Hay ${size_text(over)} compartidos entre copias de archivos: se ven dos veces pero ocupan una.", .Fill, .Hug, text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
-            }
-        }
-    }
-}
-
-priv fn draw_tech_details_section(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+priv fn draw_tech_details(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
     v.row("tech_toggle_row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
         let lbl = if s.show_tech_details { "Ocultar detalles técnicos" } else { "Ver detalles técnicos" }
         button(mut v, "tech_btn", lbl, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .ToggleTechDetails)
     }
     if !s.show_tech_details { return }
-    ui.kit.card_toned(mut v, "tech_card", .Subtle, s.theme) { mut v =>
+    panel(mut v, "tech_card", s.theme) { mut v =>
+        let lines: Vec<str> = []
         if s.account.stats.purgeable > 0 {
-            v.text(
-                "tech_purg",
-                "• Espacio purgable reportado por macOS: hasta ${size_text(s.account.stats.purgeable)} (puede solaparse con archivos ya contados; macOS lo libera automáticamente si hace falta).",
-                text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted),
-            )
+            lines.push("Espacio que macOS puede liberar por su cuenta: hasta ${size_text(s.account.stats.purgeable)} (puede coincidir con archivos ya contados).")
         }
-        let snap_txt = if s.account.local_snapshots == 0 {
-            "• Copias locales de Time Machine: ninguna detectada."
-        } else {
-            "• Copias locales de Time Machine: ${s.account.local_snapshots} instantáneas locales en el disco."
-        }
-        v.text("tech_snap", snap_txt, text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted))
+        lines.push(if s.account.local_snapshots == 0 { "Copias locales de Time Machine: ninguna." } else { "Copias locales de Time Machine: ${s.account.local_snapshots}." })
         if s.scan_done {
-            v.text(
-                "tech_scan",
-                "• Escaneo en ${s.scan_ms} ms (${s.disk.files} archivos) · Reservadas por macOS: ${s.disk.denied_system} · Sin permiso de usuario: ${s.disk.denied_tcc} · Errores: ${s.disk.scan_errors} · Omitidas (iCloud/montajes): ${s.disk.skipped}.",
-                text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted),
-            )
+            lines.push("Análisis en ${s.scan_ms} ms (${s.disk.files} archivos). Reservadas por macOS: ${s.disk.denied_system}. Sin permiso: ${s.disk.denied_tcc}. Errores: ${s.disk.scan_errors}. Omitidas (iCloud y otros discos): ${s.disk.skipped}.")
         }
+        let over = s.account.overcounted_data()
+        if s.scan_done && over >= 50_000_000 {
+            lines.push("Hay ${size_text(over)} compartidos entre copias de archivos: se ven dos veces pero ocupan una.")
+        }
+        lines.push("Las cifras pueden diferir de Ajustes del Sistema porque macOS agrupa de otra forma.")
+        for i in 0..lines.len() { paragraph(mut v, "l$i", lines[i], 12.5, ui.FACE_REGULAR, pal.muted) }
     }
 }
-
