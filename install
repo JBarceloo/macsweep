@@ -1,0 +1,35 @@
+#!/bin/sh
+# Instala la última versión publicada de MacSweep.
+#   curl -fsSL https://github.com/JBarceloo/macsweep/raw/main/install | sh
+set -eu
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+# Todo va dentro de una función: si la descarga del script se corta, no se ejecuta a medias.
+main() {
+    URL="https://github.com/JBarceloo/macsweep/releases/latest/download/MacSweep.zip"
+    [ "$(uname -s)" = Darwin ] || die "MacSweep solo funciona en macOS."
+    VERSION="$(sw_vers -productVersion)"
+    if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ]; then NEED=15; else NEED=13; fi
+    [ "${VERSION%%.*}" -ge "$NEED" ] || die "este Mac tiene macOS $VERSION y hace falta macOS $NEED o posterior."
+
+    DEST="${MACSWEEP_DEST:-/Applications}"
+    [ -n "${MACSWEEP_DEST:-}" ] || [ -w "$DEST" ] || DEST="$HOME/Applications"
+    mkdir -p "$DEST"
+    APP="$DEST/MacSweep.app"
+    [ ! -e "$APP" ] || die "MacSweep ya está en $DEST. Ábrela y usa el botón «Actualizar»."
+
+    TMP="$(mktemp -d)"
+    trap 'rm -rf "$TMP"' EXIT
+    echo "Descargando MacSweep…"
+    curl -fL --progress-bar -o "$TMP/MacSweep.zip" "$URL" || die "no se pudo descargar."
+    ditto -x -k "$TMP/MacSweep.zip" "$TMP/app" || die "la descarga está dañada."
+    codesign --verify --deep --strict "$TMP/app/MacSweep.app" || die "la app descargada no es válida; no se instala."
+    ditto "$TMP/app/MacSweep.app" "$APP"
+
+    echo "Instalada en $APP"
+    echo "Dale «Acceso total al disco» en Ajustes del Sistema > Privacidad y seguridad."
+    [ -n "${MACSWEEP_NO_OPEN:-}" ] || open "$APP"
+}
+
+main

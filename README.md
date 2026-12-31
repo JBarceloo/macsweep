@@ -34,6 +34,16 @@ El icono ya está generado. Si cambias `packaging/icon.svg`, ejecuta `swift pack
 
 ## Abrirlo en el segundo Mac
 
+En el otro Mac, abre Terminal y pega:
+
+```sh
+curl -fsSL https://github.com/JBarceloo/macsweep/raw/main/install | sh
+```
+
+El script [install](install) descarga la última publicación, comprueba su firma, la instala en Aplicaciones y la abre. Sirve para la primera instalación; después usa el botón **Actualizar**. Así macOS no muestra el aviso de «Abrir igualmente».
+
+Si prefieres hacerlo a mano:
+
 1. En el otro Mac, descarga [MacSweep.zip](https://github.com/JBarceloo/macsweep/releases/latest/download/MacSweep.zip) de la última publicación y descomprímelo.
 2. Arrastra `MacSweep.app` a Aplicaciones y ábrela. macOS la bloqueará porque no está certificada por Apple: cierra el aviso sin moverla a la Papelera.
 3. Ve a **Ajustes del Sistema > Privacidad y seguridad**, baja hasta «Seguridad» y pulsa **Abrir igualmente**.
