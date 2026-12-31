@@ -1,0 +1,57 @@
+Package {
+    name: "macsweep"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    src: "src"
+    entry: "macsweep.main"
+    ffi: Ffi {
+        symbols: [
+            "getattrlistbulk"
+            "statfs"
+            "macsweep_disable_dataless_materialization"
+            "macsweep_is_dark_mode"
+            "macsweep_has_full_disk_access"
+            "macsweep_open_fda_settings"
+            "macsweep_volume_stats"
+            "macsweep_trash_path"
+            "macsweep_trash_via_finder"
+            "macsweep_reveal_path"
+            "macsweep_open_trash"
+            "macsweep_append_log_line"
+            "macsweep_running_bundle_ids"
+            "macsweep_inspect_app_bundle"
+            "macsweep_read_launch_agent"
+            "macsweep_terminate_app"
+            "macsweep_bootout_launch_agent"
+            "macsweep_write_png"
+            "macsweep_bundle_identity"
+            "macsweep_format_date"
+            "macsweep_update_app_info"
+            "macsweep_update_machine"
+            "macsweep_update_fetch_start"
+            "macsweep_update_fetch_poll"
+            "macsweep_update_fetch_end"
+            "macsweep_update_verify"
+            "macsweep_update_sha256"
+            "macsweep_update_make_staging"
+            "macsweep_update_remove_staging"
+            "macsweep_update_can_install"
+            "macsweep_update_validate"
+            "macsweep_update_same_identity"
+            "macsweep_update_clear_quarantine"
+            "macsweep_update_swap"
+            "macsweep_update_spawn_relaunch"
+            "macsweep_update_open_after"
+        ]
+        macos: Link {
+            c_sources: ["native/macos.m", "native/update.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit", "Foundation", "Security"]
+        }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

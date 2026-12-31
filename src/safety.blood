@@ -1,0 +1,599 @@
+/// Módulo propio de seguridad y autorización de MacSweep.
+/// Aplica validación estricta de rutas (sin `/` final, sin `.` ni `..`, lista blanca de
+/// subcarpetas permitidas por ámbito, bloqueo de `com.apple` en cualquier componente),
+/// deduplicación insensible a mayúsculas (APFS), verificación anti-symlink en ancestros
+/// y comprobación `lstat` (`dev` + `ino` + tipo) antes de mover a la Papelera.
+namespace macsweep
+
+@derive(Copy, Eq)
+pub enum DeleteScope {
+    CacheCleanup
+    AppUninstall
+}
+
+pub struct PlannedItem {
+    pub node: u32 = NONE
+    pub path: str
+    pub is_dir: bool
+    pub bytes: u64
+    pub dev: u64
+    pub ino: u64
+    pub group: str
+    pub reason: str
+    pub use_finder: bool = false
+}
+
+pub struct MovedRecord {
+    pub node: u32 = NONE
+    pub source_path: str
+    pub trash_path: str
+    pub bytes: u64
+}
+
+pub struct TrashFailure {
+    pub path: str
+    pub reason: str
+    pub needs_admin: bool = false
+}
+
+pub struct TrashReport {
+    pub moved_count: u64 = 0
+    pub failed_count: u64 = 0
+    pub moved_bytes: u64 = 0
+    pub moved: Vec<MovedRecord> = []
+    pub failures: Vec<TrashFailure> = []
+    pub log_warnings: Vec<str> = []
+    /// Solo desinstalación: nombre y ruta de la app (vacíos en la limpieza de cachés).
+    pub app_name: str = ""
+    pub app_path: str = ""
+    pub kept: Vec<KeptItem> = []
+    pub warnings: Vec<str> = []
+}
+
+/// Algo relacionado que no se mueve, con el motivo que ve la persona.
+pub struct KeptItem {
+    pub path: str
+    pub reason: str
+    pub needs_admin: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum UninstallMode {
+    DeleteAll
+    KeepData
+}
+
+priv fn has_invalid_path_shape(path: str) -> bool {
+    if !path.starts_with("/") || path == "/" || path.ends_with("/") { return true }
+    if path.contains("\n") || path.contains("\r") || path.contains("\u{FFFD}") || path.contains("//") { return true }
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        let seg = parts[i]
+        if seg == "" || seg == "." || seg == ".." { return true }
+    }
+    false
+}
+
+/// Detecta identificadores de Apple en cualquier componente de la ruta
+/// (`com.apple.*`, `group.com.apple.*`, `<TEAM>.com.apple.*`).
+priv fn has_apple_component(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    for seg in lower.split("/") {
+        if seg.starts_with("com.apple.") || seg.starts_with("group.com.apple.") || seg.contains(".com.apple.") {
+            return true
+        }
+    }
+    false
+}
+
+/// Comprueba si una ruta pertenece a zonas críticas que MacSweep jamás puede mover.
+pub fn is_protected_path(path: str, home_raw: str) -> bool {
+    if has_invalid_path_shape(path) { return true }
+    let home = normalize_home(home_raw)
+    let lower = std.text.ascii_lower_str(path)
+
+    // Zonas protegidas por SIP / núcleo del sistema.
+    for root in ["/system", "/usr", "/bin", "/sbin", "/dev", "/volumes", "/cores"] {
+        if lower == root || lower.starts_with("$root/") { return true }
+    }
+    // En tests unitarios con TempDir, `home` vive bajo `/private/var/folders/...`;
+    // solo eximimos rutas estrictamente dentro de ese `home`, jamás el resto de `/private`.
+    let inside_test_home = home != "" && std.text.ascii_lower_str(home).starts_with("/private/var/folders/") &&
+        lower.starts_with("${std.text.ascii_lower_str(home)}/")
+    if !inside_test_home && (lower == "/private" || lower.starts_with("/private/")) { return true }
+
+    for exact in ["/library", "/applications", "/users", "/users/shared"] {
+        if lower == exact { return true }
+    }
+    if lower.ends_with(".photoslibrary") || lower.contains(".photoslibrary/") { return true }
+
+    // Bloquear `com.apple` en cualquier componente bajo /Library o ~/Library.
+    if (lower.starts_with("/library/") || (home != "" && lower.starts_with("${std.text.ascii_lower_str(home)}/library/"))) &&
+        has_apple_component(path) {
+        return true
+    }
+
+    if home != "" {
+        let h = std.text.ascii_lower_str(home)
+        if lower == h { return true }
+        for protected_exact in [
+            "$h/library"
+            "$h/applications"
+            "$h/desktop"
+            "$h/documents"
+            "$h/downloads"
+            "$h/pictures"
+            "$h/movies"
+            "$h/music"
+            "$h/public"
+            "$h/.trash"
+            "$h/library/caches"
+            "$h/library/logs"
+            "$h/library/preferences"
+            "$h/library/application support"
+            "$h/library/containers"
+            "$h/library/group containers"
+            "$h/library/application scripts"
+            "$h/library/launchagents"
+            "$h/library/saved application state"
+            "$h/library/httpstorages"
+            "$h/library/webkit"
+            "$h/library/cookies"
+        ] {
+            if lower == protected_exact { return true }
+        }
+        // Nunca tocar datos críticos del usuario ni sincronizados por iCloud.
+        for blocked_tree in [
+            "$h/library/mobile documents"
+            "$h/library/syncedpreferences"
+            "$h/library/cloudstorage"
+            "$h/library/keychains"
+            "$h/library/mail"
+            "$h/library/messages"
+            "$h/library/safari"
+            "$h/library/calendars"
+            "$h/library/reminders"
+            "$h/library/application support/mobilesync"
+            "$h/library/application support/clouddocs"
+            "$h/library/application support/addressbook"
+            "$h/library/application support/com.apple.tcc"
+        ] {
+            if lower == blocked_tree || lower.starts_with("$blocked_tree/") { return true }
+        }
+    }
+    false
+}
+
+/// Verifica que `path` sea un hijo directo (un solo segmento) bajo `prefix` (sin subcarpetas).
+priv fn is_direct_child(path: str, prefix: str) -> bool {
+    if !path.starts_with("$prefix/") { return false }
+    let rest = path[prefix.len() + 1..path.len()].clone()
+    rest != "" && !rest.contains("/")
+}
+
+/// Verifica que `path` sea un paquete `.app` válido (sin apuntar al interior de otro `.app`).
+priv fn is_valid_app_bundle_path(path: str, apps_root: str) -> bool {
+    if !path.starts_with("$apps_root/") { return false }
+    let rel = path[apps_root.len() + 1..path.len()].clone()
+    let lower = std.text.ascii_lower_str(rel)
+    if !lower.ends_with(".app") { return false }
+    let parts = lower.split("/")
+    // Máximo 2 niveles (p. ej. `/Applications/App.app` o `/Applications/Suite/App.app`),
+    // y ningún directorio padre puede terminar en `.app`.
+    if parts.is_empty() || parts.len() > 2 { return false }
+    for i in 0..parts.len() - 1 {
+        if parts[i].ends_with(".app") { return false }
+    }
+    true
+}
+
+/// Lista blanca estricta de rutas permitidas según el ámbito de la operación.
+pub fn is_authorized_root(path: str, home_raw: str, scope: DeleteScope) -> bool {
+    if is_protected_path(path, home_raw) { return false }
+    let home = normalize_home(home_raw)
+    match scope {
+        .CacheCleanup => {
+            if home == "" { return false }
+            if path.starts_with("$home/Library/Caches/") ||
+                path.starts_with("$home/Library/Logs/") ||
+                path.starts_with("$home/Library/Saved Application State/") {
+                return true
+            }
+            // En Descargas solo instaladores directos `.dmg` o `.pkg`.
+            if is_direct_child(path, "$home/Downloads") {
+                let lower = std.text.ascii_lower_str(path)
+                return lower.ends_with(".dmg") || lower.ends_with(".pkg")
+            }
+            false
+        }
+        .AppUninstall => {
+            if is_valid_app_bundle_path(path, "/Applications") { return true }
+            if home != "" && is_valid_app_bundle_path(path, "$home/Applications") { return true }
+            if home != "" {
+                for allowed_user_lib in [
+                    "$home/Library/Caches"
+                    "$home/Library/Logs"
+                    "$home/Library/Preferences"
+                    "$home/Library/Application Support"
+                    "$home/Library/Containers"
+                    "$home/Library/Group Containers"
+                    "$home/Library/Application Scripts"
+                    "$home/Library/Saved Application State"
+                    "$home/Library/HTTPStorages"
+                    "$home/Library/WebKit"
+                    "$home/Library/Cookies"
+                    "$home/Library/LaunchAgents"
+                ] {
+                    if path.starts_with("$allowed_user_lib/") { return true }
+                }
+            }
+            // Nada de `/Library`: requiere administrador y MacSweep nunca lo mueve.
+            false
+        }
+    }
+}
+
+/// Elimina rutas anidadas y duplicados del plan (insensible a mayúsculas para APFS).
+pub fn dedupe_nested_plan(items: Vec<PlannedItem>) -> Vec<PlannedItem> {
+    let out: Vec<PlannedItem> = []
+    for i in 0..items.len() {
+        let p = std.text.ascii_lower_str(items[i].path)
+        let covered = for j in 0..items.len() {
+            if i == j { continue }
+            let other = std.text.ascii_lower_str(items[j].path)
+            if other == p && j < i { break true }
+            if p.starts_with("$other/") { break true }
+        } else { false }
+        if !covered { out.push(items[i].clone()) }
+    }
+    out
+}
+
+/// Comprueba mediante `lstat` que ningún directorio ancestro bajo `stop_at` sea un enlace simbólico.
+pub fn has_symlink_ancestor(path: str, stop_at: str) -> bool needs { std.os.Libc } {
+    if !path.starts_with("/") { return true }
+    let dir = try { std.path.parent(path)? } catch { NotFound {} => return false }
+    while dir != "" && dir != "/" {
+        if stop_at != "" && dir == stop_at { return false }
+        let st = std.sys.zero_stat()
+        if std.os.lstat_code(dir, mut st) != 0 { return true }
+        let kind = std.sys.stat_mode(st) & 0xF000
+        if kind != 0x4000 { return true }
+        dir = try { std.path.parent(dir)? } catch { NotFound {} => break }
+    }
+    false
+}
+
+priv fn symlink_stop_root(path: str, home_raw: str) -> str {
+    let home = normalize_home(home_raw)
+    if home != "" && path.starts_with("$home/") { return home }
+    if path.starts_with("/Applications/") { return "/Applications" }
+    if path.starts_with("/Library/") { return "/Library" }
+    "/"
+}
+
+/// Qué hay en una ruta: distingue «ya no existe» de «es un enlace» y de «no se puede saber» (A4).
+@derive(Copy, Eq)
+pub enum PathKind {
+    Missing
+    Symlink
+    Present
+    Unreadable
+}
+
+pub fn probe_path(path: str) -> PathKind needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    let code = std.os.lstat_code(path, mut st)
+    // ENOENT (2) y ENOTDIR (20) son las únicas pruebas de que no está.
+    if code == 2 || code == 20 { return .Missing }
+    if code != 0 { return .Unreadable }
+    if (std.sys.stat_mode(st) & 0xF000) == 0xA000 { .Symlink } else { .Present }
+}
+
+@derive(Copy)
+pub struct TrashTally {
+    pub freed_bytes: u64 = 0
+    pub remaining: u64 = 0
+    pub unknown: u64 = 0
+}
+
+/// Solo cuenta como liberado lo que se sabe dónde quedó y ya no está (A3).
+pub fn tally_trash(moved: Vec<MovedRecord>) -> TrashTally needs { std.os.Libc } {
+    let t = TrashTally {}
+    for rec in moved {
+        if rec.trash_path == "" {
+            t.unknown += 1
+            continue
+        }
+        match probe_path(rec.trash_path) {
+            .Missing => t.freed_bytes += rec.bytes
+            .Unreadable => t.unknown += 1
+            .Symlink | .Present => t.remaining += 1
+        }
+    }
+    t
+}
+
+/// Captura la identidad (`dev`, `ino`, tipo) de cualquier archivo o carpeta (incluso < 1 MB)
+/// usando `lstat` sin seguir enlaces simbólicos.
+pub fn inspect_for_plan(path: str) -> Option<(u64, u64, bool)> needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    if std.os.lstat_code(path, mut st) != 0 { return .None }
+    let kind = std.sys.stat_mode(st) & 0xF000
+    if kind == 0xA000 { return .None }
+    let is_dir = kind == 0x4000
+    let is_reg = kind == 0x8000
+    if !is_dir && !is_reg { return .None }
+    let dev = std.sys.stat_dev(st)
+    let ino = std.sys.stat_ino(st)
+    if dev == 0 || ino == 0 { return .None }
+    .Some((dev, ino, is_dir))
+}
+
+/// Verifica identidad (`dev`, `ino`, tipo), autorización y ausencia de symlinks en ancestros
+/// justo antes de mover a la Papelera. No exige `mtime` idéntico en apps/cachés activas.
+/// Nota: existe una ventana TOCTOU residual inherente a mover por ruta en macOS.
+pub fn verify_planned_item(item: PlannedItem, home_raw: str, scope: DeleteScope) -> Option<str> needs { std.os.Libc } {
+    if !is_authorized_root(item.path, home_raw, scope) {
+        return .Some("Ruta protegida o fuera de las zonas autorizadas.")
+    }
+    if has_symlink_ancestor(item.path, symlink_stop_root(item.path, home_raw)) {
+        return .Some("Un directorio padre es un enlace simbólico o no es accesible.")
+    }
+    let st = std.sys.zero_stat()
+    if std.os.lstat_code(item.path, mut st) != 0 {
+        return .Some("El elemento ya no existe o cambió antes de moverlo.")
+    }
+    let kind = std.sys.stat_mode(st) & 0xF000
+    let is_dir = kind == 0x4000
+    let is_reg = kind == 0x8000
+    if (!is_dir && !is_reg) || is_dir != item.is_dir {
+        return .Some("El tipo del elemento cambió desde el análisis.")
+    }
+    if std.sys.stat_dev(st) != item.dev || std.sys.stat_ino(st) != item.ino {
+        return .Some("El elemento fue reemplazado desde el análisis. Reescanea antes de limpiar.")
+    }
+    .None
+}
+
+/// Ejecuta un plan de limpieza de cachés moviendo cada elemento a la Papelera tras verificarlo
+/// y registrando cada movimiento en el historial JSONL local.
+/// Para desinstalación de apps (`.AppUninstall`), exige el ejecutor dedicado con orden estricto `.app` -> restos.
+pub fn execute_trash_plan(items: Vec<PlannedItem>, home_raw: str, scope: DeleteScope, now_sec: u64) -> TrashReport needs { std.os.Libc, std.sys.Fs, MacOs } {
+    let report = TrashReport {}
+    if scope == .AppUninstall {
+        report.failed_count = items.len()
+        report.failures.push(TrashFailure {
+            path: ""
+            reason: "La desinstalación requiere el ejecutor ordenado (.app primero)."
+        })
+        return report
+    }
+    let home = normalize_home(home_raw)
+    let clean_plan = dedupe_nested_plan(items)
+    for item in clean_plan {
+        if verify_planned_item(item, home, scope) is .Some(err) {
+            report.failed_count += 1
+            report.failures.push(TrashFailure { path: item.path.clone(), reason: err })
+            continue
+        }
+        let outcome = if item.use_finder {
+            trash_item_via_finder(item.path)
+        } else {
+            trash_item_native(item.path)
+        }
+        record_outcome(mut report, item, move outcome, home, now_sec)
+    }
+    report
+}
+
+/// Anota en el informe el resultado de mover `item` y, si se movió, lo registra en el historial.
+priv fn record_outcome(mut report: TrashReport, item: PlannedItem, move outcome: TrashOutcome, home: str, now_sec: u64) needs { std.sys.Fs, MacOs } {
+    let needs_admin = false
+    let reason = match move outcome {
+        .Moved(dest) => {
+            report.moved_count += 1
+            report.moved_bytes += item.bytes
+            report.moved.push(MovedRecord {
+                node: item.node
+                source_path: item.path.clone()
+                trash_path: dest.clone()
+                bytes: item.bytes
+            })
+            if !append_trash_log(home, TrashLogEntry {
+                timestamp_sec: now_sec
+                source_path: item.path.clone()
+                trash_path: dest
+                bytes: item.bytes
+                group: item.group.clone()
+            }) {
+                report.log_warnings.push("No se pudo escribir en el historial local: ${item.path}")
+            }
+            return
+        }
+        .PermissionDenied(msg) => {
+            needs_admin = true
+            msg
+        }
+        .AutomationDenied(msg) => {
+            needs_admin = true
+            "Permiso de Automatización con Finder denegado: $msg"
+        }
+        .TimedOut(msg) => "Tiempo de espera agotado en Finder: $msg"
+        .Cancelled => "Cancelado por el usuario."
+        .Failed(msg) => msg
+    }
+    report.failed_count += 1
+    report.failures.push(TrashFailure { path: item.path.clone(), reason, needs_admin })
+}
+
+// ---------------------------------------------------------------------------
+// Desinstalación ordenada
+// ---------------------------------------------------------------------------
+
+/// ¿Es `path` igual a `other`, está dentro o lo contiene? (APFS no distingue mayúsculas).
+pub fn paths_overlap(path: str, other: str) -> bool {
+    let a = std.text.ascii_lower_str(path)
+    let b = std.text.ascii_lower_str(other)
+    a == b || a.starts_with("$b/") || b.starts_with("$a/")
+}
+
+pub fn is_user_launch_agent(path: str, home_raw: str) -> bool {
+    let home = normalize_home(home_raw)
+    home != "" && is_direct_child(path, "$home/Library/LaunchAgents") && path.ends_with(".plist")
+}
+
+/// Lo único que «Conservar mis ajustes y datos» considera regenerable. `WebKit`, `Cookies` y
+/// `HTTPStorages` quedan fuera: guardan sesiones y datos de las webs que usa la app.
+pub fn is_regenerable_for_keep(path: str, home_raw: str) -> bool {
+    let home = normalize_home(home_raw)
+    if home == "" || has_invalid_path_shape(path) { return false }
+    for dir in ["Caches", "Logs", "Saved Application State"] {
+        if path.starts_with("$home/Library/$dir/") { return true }
+    }
+    false
+}
+
+/// Invariante de conservación (§5.1): ante la duda, no se mueve.
+pub fn may_queue_leftover(path: str, mode: UninstallMode, home: str, conserved: Vec<str>) -> bool {
+    for c in conserved {
+        if paths_overlap(path, c) { return false }
+    }
+    mode != .KeepData || is_user_launch_agent(path, home) || is_regenerable_for_keep(path, home)
+}
+
+/// Acciones del sistema que usa la desinstalación; en las pruebas se sustituyen por dobles.
+pub service UninstallSys {
+    fn running_apps() -> RunningAppsInfo;
+    fn trash(path: str, use_finder: bool) -> TrashOutcome;
+    fn terminate(bundle_id: str, app_path: str, timeout_ms: u32) -> bool;
+    fn bootout(label: str) -> bool;
+}
+
+pub layer UninstallSys.Mac: UninstallSys needs { MacOs } {
+    fn running_apps() -> RunningAppsInfo { running_apps_info() }
+    fn trash(path: str, use_finder: bool) -> TrashOutcome {
+        if use_finder { trash_item_via_finder(path) } else { trash_item_native(path) }
+    }
+    fn terminate(bundle_id: str, app_path: str, timeout_ms: u32) -> bool {
+        terminate_app_gracefully(bundle_id, app_path, timeout_ms)
+    }
+    fn bootout(label: str) -> bool { bootout_launch_agent(label) }
+}
+
+/// ¿Hay que considerar abierta la app? No saberlo cuenta como abierta. `agents` son los procesos
+/// de los agentes de arranque del plan: se descargan justo después de mover la app.
+pub fn running_blocks(app: InstalledApp, info: RunningAppsInfo, agents: Vec<AgentProcess>) -> bool {
+    if info.truncated { return true }
+    app_is_running(app, without_agent_processes(app, info, agents))
+}
+
+/// Pide el cierre ordenado (nunca forzado). Devuelve "" si la app quedó cerrada, o qué decir.
+pub fn close_app(app: InstalledApp, timeout_ms: u32) -> str needs { UninstallSys } {
+    let unknown = "No podemos saber si «${app.name}» está abierta, así que no se puede desinstalar ahora. Reinicia el Mac y vuelve a intentarlo."
+    let before = UninstallSys.running_apps()
+    if before.truncated { return unknown }
+    // Los ejecutables de arranque automático no se cierran así: se descargan al desinstalar.
+    let programs = agent_processes(app)
+    if !running_blocks(app, before, programs) { return "" }
+    // Con dos copias instaladas solo se cierra la que corre desde esta ruta.
+    let bundle_id = if app.has_duplicate_id { "" } else { app.bundle_id.clone() }
+    let _ = UninstallSys.terminate(bundle_id, app.path, timeout_ms)
+    let after = UninstallSys.running_apps()
+    if after.truncated { return unknown }
+    if running_blocks(app, after, programs) {
+        return "«${app.name}» sigue abierta: puede que tenga cambios sin guardar o una parte funcionando en segundo plano. Guarda tu trabajo, ciérrala desde la propia app y vuelve a intentarlo."
+    }
+    ""
+}
+
+priv fn abort_uninstall(mut report: TrashReport, plan: UninstallPlan, reason: str, needs_admin: bool) {
+    report.failed_count += 1
+    report.failures.push(TrashFailure { path: plan.app.path.clone(), reason: reason.clone(), needs_admin })
+    keep_all_leftovers(mut report, plan)
+}
+
+priv fn keep_all_leftovers(mut report: TrashReport, plan: UninstallPlan) {
+    for item in plan.leftovers {
+        report.kept.push(KeptItem { path: item.path.clone(), reason: "No se tocó porque la aplicación no se pudo mover." })
+    }
+}
+
+/// Ejecutor ordenado: app cerrada, identidades, mover la `.app` y, solo si se movió, descargar
+/// sus agentes de usuario y mover los restos.
+///
+/// El `bootout` va después de mover la `.app` a propósito: si se cancela la contraseña o Finder
+/// falla, el agente de la persona sigue funcionando. `launchctl` descarga por etiqueta, así que
+/// no necesita que la app siga en su sitio, y el plist aún no se ha movido.
+pub fn execute_uninstall(plan: UninstallPlan, home_raw: str, now_sec: u64) -> TrashReport needs { std.os.Libc, std.sys.Fs, MacOs, UninstallSys } {
+    let home = normalize_home(home_raw)
+    let report = TrashReport { app_name: plan.ident.name.clone(), app_path: plan.app.path.clone(), kept: plan.kept.clone() }
+
+    if running_blocks(plan.ident, UninstallSys.running_apps(), plan.agent_processes()) {
+        abort_uninstall(mut report, plan, "La aplicación está abierta (o no se puede comprobar). Ciérrala y vuelve a intentarlo.", false)
+        return report
+    }
+    if verify_planned_item(plan.app, home, .AppUninstall) is .Some(err) {
+        abort_uninstall(mut report, plan, err, false)
+        return report
+    }
+
+    // El plan se vuelve a filtrar aquí: lo que haya que conservar no depende de quién lo armó.
+    let allowed: Vec<PlannedItem> = []
+    for item in plan.leftovers {
+        if may_queue_leftover(item.path, plan.mode, home, plan.conserved) && !paths_overlap(item.path, plan.app.path) {
+            allowed.push(item.clone())
+        } else {
+            report.kept.push(KeptItem { path: item.path.clone(), reason: "Se conserva porque coincide con algo que hay que conservar." })
+        }
+    }
+    let verified: Vec<PlannedItem> = []
+    for item in dedupe_nested_plan(allowed) {
+        if probe_path(item.path) == .Missing { continue }
+        if verify_planned_item(item, home, .AppUninstall) is .Some(err) {
+            report.failed_count += 1
+            report.failures.push(TrashFailure { path: item.path.clone(), reason: err })
+        } else {
+            verified.push(item.clone())
+        }
+    }
+
+    let outcome = UninstallSys.trash(plan.app.path, plan.app.use_finder)
+    let claimed = outcome is .Moved(_)
+    let left = probe_path(plan.app.path)
+    if claimed && (left == .Present || left == .Symlink) {
+        abort_uninstall(mut report, plan, "La aplicación sigue en su sitio.", false)
+        return report
+    }
+    record_outcome(mut report, plan.app, move outcome, home, now_sec)
+    if !claimed {
+        keep_all_leftovers(mut report, plan)
+        return report
+    }
+
+    for agent in plan.agents {
+        let queued = for item in verified {
+            if item.path == agent.path { break true }
+        } else { false }
+        if !queued || !is_user_launch_agent(agent.path, home) { continue }
+        // La etiqueta se vuelve a leer del propio archivo: nunca se descarga algo por suposición.
+        let label = launch_agent_label(agent.path)
+        if label == "" || label != agent.label || label.starts_with("com.apple.") || label.contains("/") {
+            report.warnings.push("El arranque automático «${agent.label}» cambió; dejará de cargarse al reiniciar el Mac.")
+        } else if !UninstallSys.bootout(label) {
+            report.warnings.push("No se pudo detener «$label» ahora; dejará de cargarse al reiniciar el Mac.")
+        }
+    }
+
+    for item in verified {
+        if probe_path(item.path) == .Missing { continue }
+        if verify_planned_item(item, home, .AppUninstall) is .Some(err) {
+            report.failed_count += 1
+            report.failures.push(TrashFailure { path: item.path.clone(), reason: err })
+            continue
+        }
+        let moved = UninstallSys.trash(item.path, false)
+        record_outcome(mut report, item, move moved, home, now_sec)
+    }
+    report
+}

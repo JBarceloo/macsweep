@@ -1,0 +1,235 @@
+/// Reglas de la desinstalación: qué apps se pueden quitar, qué se mueve y qué se conserva en
+/// cada modo, y el plan inmutable que se congela antes de pedir confirmación. No mueve nada.
+namespace macsweep
+
+pub struct PlannedAgent {
+    pub path: str
+    pub label: str
+    pub program: str
+    pub helper_id: str = ""
+}
+
+pub fn UninstallPlan.agent_processes(p: UninstallPlan) -> Vec<AgentProcess> {
+    let out: Vec<AgentProcess> = []
+    for a in p.agents { out.push(AgentProcess { program: a.program.clone(), helper_id: a.helper_id.clone() }) }
+    out
+}
+
+pub struct UninstallPlan {
+    /// La app tal como era al preparar el plan (sin restos), para volver a comprobar si está abierta.
+    pub ident: InstalledApp
+    pub mode: UninstallMode
+    pub app: PlannedItem
+    pub leftovers: Vec<PlannedItem> = []
+    pub agents: Vec<PlannedAgent> = []
+    pub kept: Vec<KeptItem> = []
+    pub conserved: Vec<str> = []
+    /// La app usa datos que no se pueden volver a descargar.
+    pub data_warning: str = ""
+    pub app_unmeasured: bool = false
+    pub unmeasured: u64 = 0
+}
+
+pub struct PlanRefused {
+    pub reason: str
+    pub running: bool = false
+}
+
+pub struct UninstallBlock {
+    pub title: str
+    pub detail: str
+}
+
+/// Apps que MacSweep no desinstala, con la explicación y la alternativa.
+pub fn uninstall_block(app: InstalledApp) -> Option<UninstallBlock> {
+    if app.is_symlink {
+        return .Some(UninstallBlock {
+            title: "Es un acceso directo, no la app"
+            detail: "La aplicación real está en otra carpeta. Muéstrala en Finder y muévela desde allí si quieres quitarla."
+        })
+    }
+    if app.needs_official_uninstaller {
+        let why = if app.is_immutable { "macOS la tiene protegida contra cambios" }
+            else if app.has_system_extension { "Instala extensiones en el sistema" }
+            else { "Instala servicios en el sistema" }
+        return .Some(UninstallBlock {
+            title: "Usa su desinstalador oficial"
+            detail: "$why, y borrarla a medias puede dejar tu Mac con problemas. Usa el desinstalador del fabricante."
+        })
+    }
+    .None
+}
+
+/// Motivo por el que solo se puede quitar la aplicación, sin sus datos; "" si no aplica.
+pub fn app_only_reason(app: InstalledApp) -> str {
+    if app.has_duplicate_id {
+        return "Tienes varias copias de esta app y comparten sus datos. Solo se quitará esta copia."
+    }
+    if app.is_apple { return "Es una aplicación de Apple: solo se quita la app, sus datos no se tocan." }
+    if app.is_wrapped {
+        return "Es una app de iPhone o iPad y no podemos saber con seguridad cuáles son sus datos. Solo se quita la app."
+    }
+    ""
+}
+
+/// Modo que se aplica de verdad: sin poder verlo todo, nunca se promete «Eliminar todo».
+pub fn effective_mode(app: InstalledApp, wanted: UninstallMode) -> UninstallMode {
+    if app.data_incomplete { .KeepData } else { wanted }
+}
+
+/// Aviso extra para apps que suelen guardar en su contenedor cosas irrecuperables.
+pub fn sensitive_data_warning(app: InstalledApp) -> str {
+    let id = std.text.ascii_lower_str(app.bundle_id)
+    for (prefix, what) in [
+        ("com.1password.", "tus contraseñas y cajas fuertes")
+        ("com.agilebits.", "tus contraseñas y cajas fuertes")
+        ("com.bitwarden.", "tus contraseñas")
+        ("org.keepassxc.", "tus contraseñas")
+        ("com.docker.", "las imágenes, contenedores y bases de datos de Docker")
+        ("dev.orbstack", "las máquinas y volúmenes de OrbStack")
+        ("dev.kdrag0n.", "las máquinas y volúmenes de OrbStack")
+        ("com.utmapp.", "tus máquinas virtuales")
+        ("com.parallels.", "tus máquinas virtuales")
+        ("com.vmware.", "tus máquinas virtuales")
+        ("net.whatsapp.", "conversaciones y archivos guardados en este Mac")
+        ("org.whispersystems.", "conversaciones guardadas solo en este Mac")
+        ("ru.keepcoder.telegram", "chats secretos y archivos guardados en este Mac")
+        ("com.postgresapp.", "tus bases de datos")
+    ] {
+        if id.starts_with(prefix) { return "Puede guardar $what. Si no tienes copia, no los podrás recuperar después de vaciar la Papelera." }
+    }
+    ""
+}
+
+/// La app con las casillas que la persona cambió (por ruta, así sobrevive a recargas).
+pub fn app_with_choices(app: InstalledApp, choices: std.Map<str, bool>) -> InstalledApp {
+    let out = app.clone()
+    for i in 0..out.related.len() {
+        if choices.lookup(out.related[i].path) is .Some(on) { out.related[i].selected = on }
+    }
+    out
+}
+
+pub struct LeftoverSplit {
+    pub queued: Vec<AppRelatedFile> = []
+    pub kept: Vec<KeptItem> = []
+}
+
+/// Reparte los restos entre «se mueve» y «se conserva». Las casillas ya vienen en `selected`.
+pub fn split_leftovers(app: InstalledApp, mode: UninstallMode, home: str) -> LeftoverSplit {
+    let out = LeftoverSplit {}
+    let app_only = app_only_reason(app) != ""
+    let candidates: Vec<AppRelatedFile> = []
+    for r in app.related {
+        let why = if r.needs_admin { "Requiere administrador" }
+            else if app_only { "Solo se quita la aplicación" }
+            else if mode == .KeepData && r.role == .SettingsAndData { "Son tus ajustes y datos" }
+            else if !r.selected { "No está marcado" }
+            else if mode == .KeepData && r.role == .Cache && !is_regenerable_for_keep(r.path, home) { "Puede guardar tus sesiones o datos de webs" }
+            else { "" }
+        if why == "" {
+            candidates.push(r.clone())
+        } else {
+            out.kept.push(KeptItem { path: r.path.clone(), reason: why, needs_admin: r.needs_admin })
+        }
+    }
+    let conserved: Vec<str> = []
+    for k in out.kept { conserved.push(k.path.clone()) }
+    for r in candidates {
+        if may_queue_leftover(r.path, mode, home, conserved) {
+            out.queued.push(r.clone())
+        } else {
+            out.kept.push(KeptItem { path: r.path.clone(), reason: "Contiene o está dentro de algo que se conserva" })
+        }
+    }
+    out
+}
+
+/// Congela ruta, tipo, `dev`, `ino`, identificador y modo antes de abrir la confirmación.
+/// `app` trae en `selected` las casillas de la persona.
+pub fn build_uninstall_plan(app: InstalledApp, mode: UninstallMode, home_raw: str, running: RunningAppsInfo) -> UninstallPlan needs { std.os.Libc } fails { PlanRefused } {
+    let home = normalize_home(home_raw)
+    if uninstall_block(app) is .Some(b) { fail PlanRefused { reason: "${b.title}. ${b.detail}" } }
+    if mode == .DeleteAll && app.data_incomplete && app_only_reason(app) == "" {
+        fail PlanRefused { reason: "Sin poder revisar todas las carpetas no se puede ofrecer «Eliminar todo». Usa «Conservar mis ajustes y datos»." }
+    }
+    let split = split_leftovers(app, mode, home)
+    let processes: Vec<AgentProcess> = []
+    for r in split.queued {
+        if r.role == .LaunchAgent { processes.push(AgentProcess { program: r.launch_program.clone(), helper_id: r.launch_helper_id.clone() }) }
+    }
+    if running_blocks(app, running, processes) {
+        fail PlanRefused { reason: "«${app.name}» está abierta (o no podemos comprobarlo). Ciérrala primero.", running: true }
+    }
+
+    let .Some((dev, ino, is_dir)) = inspect_for_plan(app.path) else {
+        fail PlanRefused { reason: "La aplicación ya no está donde estaba. Actualiza la lista." }
+    }
+    let item = PlannedItem {
+        path: app.path.clone()
+        is_dir
+        bytes: app.app_bytes ?? 0
+        dev
+        ino
+        group: AppItemRole.AppBundle.label()
+        reason: "La propia aplicación"
+        use_finder: app.is_root_owned || app.is_other_user
+    }
+    if verify_planned_item(item, home, .AppUninstall) is .Some(err) { fail PlanRefused { reason: err } }
+
+    let ident = app.clone()
+    ident.related = []
+    let plan = UninstallPlan { ident, mode, app: item, kept: split.kept.clone(), data_warning: sensitive_data_warning(app), app_unmeasured: app.app_bytes is .None }
+    for r in split.queued {
+        if probe_path(r.path) == .Missing { continue }
+        let .Some((rdev, rino, rdir)) = inspect_for_plan(r.path) else {
+            plan.kept.push(KeptItem { path: r.path.clone(), reason: "Es un enlace o no se puede comprobar" })
+            continue
+        }
+        let entry = PlannedItem {
+            path: r.path.clone()
+            is_dir: rdir
+            bytes: r.bytes ?? 0
+            dev: rdev
+            ino: rino
+            group: r.role.label()
+            reason: r.reason.clone()
+        }
+        if verify_planned_item(entry, home, .AppUninstall) is .Some(err) {
+            plan.kept.push(KeptItem { path: r.path.clone(), reason: err })
+            continue
+        }
+        plan.leftovers.push(entry)
+    }
+    plan.leftovers = dedupe_nested_plan(plan.leftovers.clone())
+    for k in plan.kept { plan.conserved.push(k.path.clone()) }
+    for e in plan.leftovers {
+        for r in split.queued {
+            if r.path != e.path { continue }
+            if r.bytes is .None { plan.unmeasured += 1 }
+            if r.role == .LaunchAgent && r.launch_label != "" && is_user_launch_agent(r.path, home) {
+                plan.agents.push(PlannedAgent { path: r.path.clone(), label: r.launch_label.clone(), program: r.launch_program.clone(), helper_id: r.launch_helper_id.clone() })
+            }
+        }
+    }
+    plan
+}
+
+/// Bytes y número de elementos del plan para una categoría (`group`).
+pub fn UninstallPlan.group_total(p: UninstallPlan, group: str) -> (u64, u64) {
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for e in p.leftovers {
+        if e.group == group {
+            count += 1
+            bytes += e.bytes
+        }
+    }
+    (count, bytes)
+}
+
+pub fn UninstallPlan.total_bytes(p: UninstallPlan) -> u64 {
+    let sum = p.app.bytes
+    for e in p.leftovers { sum += e.bytes }
+    sum
+}

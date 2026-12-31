@@ -1,0 +1,582 @@
+/// Actualizador: comprueba, descarga, verifica y sustituye la app. Solo actúa cuando se pide.
+///
+/// La publicación son tres archivos estáticos: `latest.json`, su firma y `MacSweep.zip`. La firma
+/// se comprueba sobre los bytes exactos antes de interpretarlos, y el zip contra el manifiesto.
+namespace macsweep
+
+pub const BUNDLE_ID: str = "com.macsweep.app"
+const MAX_MANIFEST: u64 = 65_536
+const MAX_SIGNATURE: u64 = 1_024
+const MAX_ZIP: u64 = 300_000_000
+const MAX_NOTES: u64 = 4_000
+
+pub shareable extern service Updater {
+    priv fn app_info(mut out: [u8], mut out_len: u64) -> i32 = "macsweep_update_app_info"
+    priv fn machine(mut out: [u8], mut out_len: u64) -> i32 = "macsweep_update_machine"
+    priv fn fetch_start(url: [u8], dest: [u8], max_bytes: u64, timeout_s: u32, allow_local: u32) -> u64 = "macsweep_update_fetch_start"
+    priv fn fetch_poll(handle: u64, mut received: u64, mut expected: u64, mut http: u64) -> i32 = "macsweep_update_fetch_poll"
+    priv fn fetch_end(handle: u64) -> i32 = "macsweep_update_fetch_end"
+    priv fn verify(data: [u8], sig: [u8], key: [u8]) -> i32 = "macsweep_update_verify"
+    priv fn sha256(path: [u8], mut out: [u8], mut out_len: u64, mut size: u64) -> i32 = "macsweep_update_sha256"
+    priv fn make_staging(installed: [u8], mut out: [u8], mut out_len: u64) -> i32 = "macsweep_update_make_staging"
+    priv fn remove_staging(path: [u8]) -> i32 = "macsweep_update_remove_staging"
+    priv fn can_install(path: [u8], need_bytes: u64) -> i32 = "macsweep_update_can_install"
+    priv fn validate(path: [u8], bundle_id: [u8], version: [u8], want_arm: u32) -> i32 = "macsweep_update_validate"
+    priv fn same_identity(installed: [u8], candidate: [u8]) -> i32 = "macsweep_update_same_identity"
+    priv fn clear_quarantine(path: [u8]) -> i32 = "macsweep_update_clear_quarantine"
+    priv fn swap(staged: [u8], installed: [u8]) -> i32 = "macsweep_update_swap"
+    priv fn spawn_relaunch(app: [u8]) -> i32 = "macsweep_update_spawn_relaunch"
+    priv fn open_after(pid: u64) -> i32 = "macsweep_update_open_after"
+}
+
+/// Origen de las publicaciones, grabado en el Info.plist (y por tanto firmado con la app).
+pub struct UpdateConfig {
+    pub base_url: str
+    pub public_key: str
+    /// Admite `file:` y bucle local. El script de empaquetado nunca lo activa.
+    pub allow_local: bool = false
+}
+
+/// La copia en ejecución. `path` vacío: no se está ejecutando desde un `.app`.
+pub struct AppBuild {
+    pub path: str = ""
+    pub version: str = ""
+    pub config: Option<UpdateConfig> = .None
+}
+
+pub struct Machine {
+    pub arm: bool
+    pub macos: str
+}
+
+@derive(std.Json)
+pub struct MinimumMacos {
+    pub arm64: str = ""
+    pub x86_64: str = ""
+}
+
+@derive(std.Json)
+pub struct Manifest {
+    pub version: str
+    pub zip_sha256: str
+    pub zip_size: u64
+    pub minimum_macos: MinimumMacos
+    pub notes: str = ""
+}
+
+/// Una actualización ya descargada, verificada y descomprimida junto a la app.
+pub struct PreparedUpdate {
+    pub staging: str
+    pub app: str
+    pub version: str
+    /// La firma nueva no cumple el requisito de la actual: macOS olvidará los permisos.
+    pub resets_permission: bool
+}
+
+@derive(Eq)
+pub enum UpdateProblem {
+    NotConfigured
+    InsecureAddress
+    Offline
+    TimedOut
+    Server(u64)
+    Download
+    TooLarge
+    BadSignature
+    BadManifest
+    NotNewer
+    UnsupportedMac(str)
+    BadArchive
+    BadBundle(str)
+    NotInstalled
+    Translocated
+    ReadOnly
+    NoPermission
+    NoSpace(u64)
+    InstallFailed(u64)
+    Rejected
+    RollbackFailed
+    Cancelled
+}
+
+pub struct UpdateFailed {
+    pub problem: UpdateProblem
+}
+
+/// Explicación para la persona.
+pub fn UpdateProblem.message(p: UpdateProblem) -> str {
+    match p {
+        .NotConfigured => "Las actualizaciones todavía no están configuradas en esta copia de MacSweep."
+        .InsecureAddress => "La dirección de actualizaciones no es segura (debe empezar por https)."
+        .Offline => "No hay conexión a internet o no se puede llegar al servidor. Compruébala y vuelve a intentarlo."
+        .TimedOut => "El servidor ha tardado demasiado en responder. Vuelve a intentarlo más tarde."
+        .Server(code) => if code == 404 {
+            "No hay ninguna versión publicada en la dirección configurada (error 404)."
+        } else {
+            "El servidor ha respondido con un error ($code). Vuelve a intentarlo más tarde."
+        }
+        .Download => "No se pudo descargar la actualización. Vuelve a intentarlo."
+        .TooLarge => "La descarga es más grande de lo esperado y se ha descartado."
+        .BadSignature => "La firma de la publicación no es válida. Por seguridad no se instala nada."
+        .BadManifest => "Los datos de la publicación están dañados. Por seguridad no se instala nada."
+        .NotNewer => "La versión publicada no es más nueva que la que tienes."
+        .UnsupportedMac(need) => if need == "" {
+            "Esa versión no es compatible con el procesador de este Mac."
+        } else {
+            "Esa versión necesita macOS $need o posterior."
+        }
+        .BadArchive => "La descarga está incompleta o no coincide con la publicada. Vuelve a buscar actualizaciones."
+        .BadBundle(why) => "La app descargada no es válida ($why). No se ha cambiado nada."
+        .NotInstalled => "Solo se puede actualizar la app MacSweep, no una copia suelta del programa."
+        .Translocated => "macOS está ejecutando MacSweep desde una ubicación temporal. Ciérrala, mueve MacSweep a Aplicaciones y vuelve a abrirla."
+        .ReadOnly => "MacSweep está en un disco de solo lectura. Ciérrala, mueve MacSweep a Aplicaciones y vuelve a abrirla."
+        .NoPermission => "No tienes permiso para cambiar MacSweep donde está. Muévela a Aplicaciones con un usuario administrador; si macOS lo ha bloqueado, permítelo en Ajustes del Sistema > Privacidad y seguridad > Gestión de apps."
+        .NoSpace(need) => "No hay espacio libre suficiente. Libera al menos ${size_text(need)} y vuelve a intentarlo."
+        .InstallFailed(code) => "No se pudo sustituir la app (error $code). Sigues teniendo la versión anterior."
+        .Rejected => "La versión nueva no superó la comprobación final. Sigues teniendo la versión anterior."
+        .RollbackFailed => "La actualización no se pudo completar ni deshacer. No cierres MacSweep sin copiar antes el zip de la publicación y vuelve a instalarlo a mano."
+        .Cancelled => "Actualización cancelada."
+    }
+}
+
+fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+fn native_text(buf: std.bytes.Bytes, len: u64) -> str {
+    std.text.from_utf8_lossy(buf.view_range(0, std.num.min(len, buf.len())))
+}
+
+/// `X.Y.Z` con cifras sin ceros a la izquierda; cualquier otra forma no es una versión.
+pub fn parse_version(text: str) -> Option<(u64, u64, u64)> {
+    let parts = text.split(".")
+    if parts.len() != 3 { return .None }
+    let nums: Vec<u64> = []
+    for p in parts {
+        if p.is_empty() || p.len() > 6 || (p.len() > 1 && p.starts_with("0")) { return .None }
+        let n: u64 = 0
+        for i in 0..p.len() {
+            let c = p.byte(i).to_u64()
+            if c < 48 || c > 57 { return .None }
+            n = n * 10 + (c - 48)
+        }
+        nums.push(n)
+    }
+    .Some((nums[0], nums[1], nums[2]))
+}
+
+pub fn is_newer(candidate: str, current: str) -> bool {
+    let .Some(a) = parse_version(candidate) else { return false }
+    let .Some(b) = parse_version(current) else { return false }
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    a.2 > b.2
+}
+
+/// `actual >= needed` para versiones de macOS de 2 o 3 números.
+fn macos_at_least(actual: str, needed: str) -> bool {
+    let a = macos_parts(actual)
+    let b = macos_parts(needed)
+    let (.Some(x), .Some(y)) = (a, b) else { return false }
+    for i in 0..3 {
+        if x[i] != y[i] { return x[i] > y[i] }
+    }
+    true
+}
+
+fn macos_parts(text: str) -> Option<Vec<u64>> {
+    let parts = text.split(".")
+    if parts.is_empty() || parts.len() > 3 { return .None }
+    let out: Vec<u64> = [0, 0, 0]
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 4 { return .None }
+        for k in 0..p.len() {
+            let c = p.byte(k).to_u64()
+            if c < 48 || c > 57 { return .None }
+            out[i] = out[i] * 10 + (c - 48)
+        }
+    }
+    .Some(move out)
+}
+
+/// Texto ajeno: sin caracteres de control y con un tope de tamaño.
+pub fn plain_notes(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let u: u32 = c
+        // Fuera controles, salvo salto de línea, e inversores de dirección del texto.
+        if (u < 32 && u != 10) || (u >= 127 && u < 160) || (u >= 0x202A && u <= 0x202E) || (u >= 0x2066 && u <= 0x2069) { continue }
+        if out.len() >= MAX_NOTES {
+            out.push("…")
+            break
+        }
+        out.push(text_of_char(u))
+    }
+    out.trim().clone()
+}
+
+fn text_of_char(u: u32) -> str {
+    let b: Vec<u8> = []
+    if u < 0x80 {
+        b.push(u.to_u8())
+    } else if u < 0x800 {
+        b.push((0xC0 | (u >> 6)).to_u8())
+        b.push((0x80 | (u & 0x3F)).to_u8())
+    } else if u < 0x10000 {
+        b.push((0xE0 | (u >> 12)).to_u8())
+        b.push((0x80 | ((u >> 6) & 0x3F)).to_u8())
+        b.push((0x80 | (u & 0x3F)).to_u8())
+    } else {
+        b.push((0xF0 | (u >> 18)).to_u8())
+        b.push((0x80 | ((u >> 12) & 0x3F)).to_u8())
+        b.push((0x80 | ((u >> 6) & 0x3F)).to_u8())
+        b.push((0x80 | (u & 0x3F)).to_u8())
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Lee versión y configuración del Info.plist de la app en ejecución.
+pub fn read_app_build() -> AppBuild needs { Updater } {
+    let buf = std.bytes.Bytes.zeroed(8192)
+    let len: u64 = 0
+    let code = {
+        let into: [u8] = buf.slice_mut(0, 8192)
+        Updater.app_info(mut into, mut len)
+    }
+    let out = AppBuild {}
+    if code != 0 { return out }
+    let url = ""
+    let key = ""
+    let local = false
+    for line in native_text(buf, len).lines() {
+        if line.starts_with("path=") { out.path = line[5..line.len()].clone() }
+        else if line.starts_with("version=") { out.version = line[8..line.len()].clone() }
+        else if line.starts_with("url=") { url = line[4..line.len()].clone() }
+        else if line.starts_with("key=") { key = line[4..line.len()].clone() }
+        else if line == "local=1" { local = true }
+    }
+    if url != "" && key != "" {
+        out.config = .Some(UpdateConfig { base_url: url, public_key: key, allow_local: local })
+    }
+    out
+}
+
+pub fn read_machine() -> Machine needs { Updater } {
+    let buf = std.bytes.Bytes.zeroed(64)
+    let len: u64 = 0
+    let _ = {
+        let into: [u8] = buf.slice_mut(0, 64)
+        Updater.machine(mut into, mut len)
+    }
+    let lines = native_text(buf, len).split("\n")
+    Machine {
+        arm: !lines.is_empty() && lines[0] == "arm64"
+        macos: if lines.len() > 1 { lines[1].clone() } else { "" }
+    }
+}
+
+fn make_staging(installed: str) -> str needs { Updater } fails { UpdateFailed } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let len: u64 = 0
+    let code = {
+        let p: [u8] = bytes_of(installed).view_of()
+        let into: [u8] = buf.slice_mut(0, 4096)
+        Updater.make_staging(p, mut into, mut len)
+    }
+    if code != 0 { fail UpdateFailed { problem: .NoPermission } }
+    native_text(buf, len)
+}
+
+fn remove_staging(path: str) needs { Updater } {
+    let _ = Updater.remove_staging(bytes_of(path).view_of())
+}
+
+/// Descarga `url` en `dest` (que no debe existir), con tope de tamaño y de tiempo.
+fn download(
+    config: UpdateConfig,
+    name: str,
+    dest: str,
+    max_bytes: u64,
+    timeout_s: u32,
+    active: std.sync.Atomic<u64>,
+    gen: u64,
+    on_progress: |u64| -> (),
+) needs { Updater, std.tasks.Tasks } fails { UpdateFailed } {
+    let base = config.base_url.clone()
+    if !base.ends_with("/") { base.push("/") }
+    base.push(name)
+    let handle = {
+        let u: [u8] = bytes_of(base).view_of()
+        let d: [u8] = bytes_of(dest).view_of()
+        Updater.fetch_start(u, d, max_bytes, timeout_s, if config.allow_local { 1 } else { 0 })
+    }
+    if handle == 0 { fail UpdateFailed { problem: .InsecureAddress } }
+    defer { let _ = Updater.fetch_end(handle) }
+    let last: u64 = 0
+    loop {
+        if active.load(.Acquire) != gen { fail UpdateFailed { problem: .Cancelled } }
+        let received: u64 = 0
+        let expected: u64 = 0
+        let http: u64 = 0
+        let state = Updater.fetch_poll(handle, mut received, mut expected, mut http)
+        if received != last {
+            last = received
+            on_progress(received)
+        }
+        if state == 1 { return }
+        if state != 0 {
+            let problem: UpdateProblem = match state {
+                2 => .Offline
+                3 => .TooLarge
+                4 => .Server(http)
+                6 => .InsecureAddress
+                7 => .Cancelled
+                8 => .TimedOut
+                _ => .Download
+            }
+            fail UpdateFailed { problem }
+        }
+        let _ = try { std.tasks.sleep(std.time.millis(40))? } catch {
+            std.tasks.Cancelled { .. } => fail UpdateFailed { problem: .Cancelled }
+        }
+        continue()
+    }
+}
+
+fn read_small(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { UpdateFailed } {
+    try { std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_nofollow(path, max)?) } catch {
+        std.sys.IoError { .. } => fail UpdateFailed { problem: .Download }
+    }
+}
+
+/// Comprueba la firma y, solo después, interpreta el manifiesto.
+pub fn read_manifest(data: Vec<u8>, signature: Vec<u8>, public_key: str) -> Manifest needs { Updater } fails { UpdateFailed } {
+    let code = {
+        let d: [u8] = data.view_of()
+        let s: [u8] = signature.view_of()
+        let k: [u8] = bytes_of(public_key).view_of()
+        Updater.verify(d, s, k)
+    }
+    if code != 0 { fail UpdateFailed { problem: .BadSignature } }
+    let manifest: Manifest = try {
+        std.json.decode<Manifest>(std.text.from_utf8(data)?)?
+    } catch {
+        std.json.Bad { .. } => fail UpdateFailed { problem: .BadManifest }
+        std.Malformed { .. } => fail UpdateFailed { problem: .BadManifest }
+    }
+    if parse_version(manifest.version) is .None || manifest.zip_sha256.len() != 64 || manifest.zip_size == 0 {
+        fail UpdateFailed { problem: .BadManifest }
+    }
+    if manifest.zip_size > MAX_ZIP { fail UpdateFailed { problem: .TooLarge } }
+    manifest.notes = plain_notes(manifest.notes)
+    move manifest
+}
+
+/// Falla si este Mac no puede ejecutar la versión publicada.
+pub fn check_supported(manifest: Manifest, machine: Machine) fails { UpdateFailed } {
+    let need = if machine.arm { manifest.minimum_macos.arm64.clone() } else { manifest.minimum_macos.x86_64.clone() }
+    if need == "" { fail UpdateFailed { problem: .UnsupportedMac("") } }
+    if !macos_at_least(machine.macos, need) { fail UpdateFailed { problem: .UnsupportedMac(need) } }
+}
+
+/// `.None`: ya está al día. Una versión igual o anterior nunca se ofrece.
+pub fn check_for_update(build: AppBuild, machine: Machine) -> Option<Manifest> needs { Updater, std.sys.Fs, std.tasks.Tasks } fails { UpdateFailed } {
+    let .Some(config) = build.config else { fail UpdateFailed { problem: .NotConfigured } }
+    // En el volumen de arranque: buscar también funciona si la app está en un disco de solo lectura.
+    let staging = make_staging("/private/tmp")?
+    defer remove_staging(staging)
+    let active = std.sync.Atomic.new(1u64)
+    download(config, "latest.json", "$staging/latest.json", MAX_MANIFEST, 40, active, 1, |_n: u64| -> () {})?
+    download(config, "latest.json.sig", "$staging/latest.json.sig", MAX_SIGNATURE, 40, active, 1, |_n: u64| -> () {})?
+    let data = read_small("$staging/latest.json", MAX_MANIFEST)?
+    let signature = read_small("$staging/latest.json.sig", MAX_SIGNATURE)?
+    let manifest = read_manifest(data, signature, config.public_key)?
+    if !is_newer(manifest.version, build.version) { return .None }
+    check_supported(manifest, machine)?
+    .Some(move manifest)
+}
+
+/// Bytes libres que se piden junto a la app: el zip, la app descomprimida y margen.
+pub fn space_needed(zip_size: u64) -> u64 {
+    zip_size * 5 + 50_000_000
+}
+
+pub fn install_problem(path: str, need: u64) -> Option<UpdateProblem> needs { Updater } {
+    if path == "" { return .Some(.NotInstalled) }
+    match Updater.can_install(bytes_of(path).view_of(), need) {
+        0 => .None
+        1 => .Some(.Translocated)
+        2 => .Some(.ReadOnly)
+        3 => .Some(.NoPermission)
+        4 => .Some(.NoSpace(need))
+        _ => .Some(.NotInstalled)
+    }
+}
+
+fn check_bundle(path: str, version: str, machine: Machine) needs { Updater } fails { UpdateFailed } {
+    let code = {
+        let p: [u8] = bytes_of(path).view_of()
+        let id: [u8] = bytes_of(BUNDLE_ID).view_of()
+        let v: [u8] = bytes_of(version).view_of()
+        Updater.validate(p, id, v, if machine.arm { 1 } else { 0 })
+    }
+    let why = match code {
+        0 => return
+        1 => "no es un paquete de app"
+        2 => "contiene enlaces que salen del paquete"
+        3 => "no es MacSweep"
+        4 => "su versión no es la anunciada"
+        5 => "su firma de código no es válida"
+        _ => "no tiene código para este Mac"
+    }
+    fail UpdateFailed { problem: .BadBundle(why.clone()) }
+}
+
+fn check_zip(path: str, manifest: Manifest) needs { Updater } fails { UpdateFailed } {
+    let buf = std.bytes.Bytes.zeroed(128)
+    let len: u64 = 0
+    let size: u64 = 0
+    let code = {
+        let p: [u8] = bytes_of(path).view_of()
+        let into: [u8] = buf.slice_mut(0, 128)
+        Updater.sha256(p, mut into, mut len, mut size)
+    }
+    if code != 0 || size != manifest.zip_size || native_text(buf, len) != std.text.ascii_lower_str(manifest.zip_sha256) {
+        fail UpdateFailed { problem: .BadArchive }
+    }
+}
+
+fn unpack(staging: str) -> str needs { std.sys.Fs, std.sys.Process } fails { UpdateFailed } {
+    let into = "$staging/nueva"
+    let single = try {
+        let cmd = std.sys.command("/usr/bin/ditto")
+        for a in ["-x", "-k", "$staging/MacSweep.zip", into.clone()] { std.sys.arg(mut cmd, a) }
+        let _ = std.sys.Process.run(cmd)?
+        let found = std.sys.Fs.list(into)?
+        found.len() == 1 && found[0].name == "MacSweep.app"
+    } catch {
+        std.sys.IoError { .. } => fail UpdateFailed { problem: .BadArchive }
+        std.sys.Nonzero { .. } => fail UpdateFailed { problem: .BadArchive }
+    }
+    if !single { fail UpdateFailed { problem: .BadBundle("el zip debe contener solo MacSweep.app") } }
+    "$into/MacSweep.app"
+}
+
+/// Descarga, verifica y deja la versión nueva lista junto a la app. No cambia nada instalado.
+pub fn prepare_update(
+    build: AppBuild,
+    machine: Machine,
+    manifest: Manifest,
+    active: std.sync.Atomic<u64>,
+    gen: u64,
+    on_progress: |u64| -> (),
+) -> PreparedUpdate needs { Updater, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { UpdateFailed } {
+    let .Some(config) = build.config else { fail UpdateFailed { problem: .NotConfigured } }
+    if !is_newer(manifest.version, build.version) { fail UpdateFailed { problem: .NotNewer } }
+    check_supported(manifest, machine)?
+    if install_problem(build.path, space_needed(manifest.zip_size)) is .Some(problem) {
+        fail UpdateFailed { problem }
+    }
+    let staging = make_staging(build.path)?
+    errdefer remove_staging(staging)
+    download(config, "MacSweep.zip", "$staging/MacSweep.zip", manifest.zip_size, 900, active, gen, on_progress)?
+    check_zip("$staging/MacSweep.zip", manifest)?
+    let app = unpack(staging)?
+    check_bundle(app, manifest.version, machine)?
+    let _ = Updater.clear_quarantine(bytes_of(app).view_of())
+    let same = {
+        let a: [u8] = bytes_of(build.path).view_of()
+        let b: [u8] = bytes_of(app).view_of()
+        Updater.same_identity(a, b)
+    }
+    PreparedUpdate { staging, app, version: manifest.version.clone(), resets_permission: same != 1 }
+}
+
+pub fn discard_update(prepared: PreparedUpdate) needs { Updater } {
+    remove_staging(prepared.staging)
+}
+
+fn swap_paths(a: str, b: str) -> i32 needs { Updater } {
+    let x: [u8] = bytes_of(a).view_of()
+    let y: [u8] = bytes_of(b).view_of()
+    Updater.swap(x, y)
+}
+
+/// Pone `staged` en `installed` de una vez; si `accept` rechaza el resultado, deshace el cambio.
+/// Al volver con éxito, la versión anterior queda en `staged`.
+pub fn swap_in(staged: str, installed: str, accept: |str| -> bool) needs { Updater } fails { UpdateFailed } {
+    let code = swap_paths(staged, installed)
+    if code == 1 || code == 13 { fail UpdateFailed { problem: .NoPermission } }
+    if code == 30 { fail UpdateFailed { problem: .ReadOnly } }
+    if code != 0 { fail UpdateFailed { problem: .InstallFailed(code.to_u64()) } }
+    if !accept(installed) {
+        if swap_paths(staged, installed) != 0 { fail UpdateFailed { problem: .RollbackFailed } }
+        fail UpdateFailed { problem: .Rejected }
+    }
+}
+
+/// Qué hacer con la versión sustituida.
+@derive(Copy, Eq)
+pub enum OldCopy {
+    /// A la Papelera, para poder volver atrás.
+    Trash
+    /// Borrarla con la carpeta temporal (pruebas: no se toca la Papelera real).
+    Discard
+}
+
+/// Sustituye la app instalada por la preparada. Si algo falla, queda la anterior.
+pub fn install_update(build: AppBuild, machine: Machine, prepared: PreparedUpdate, old: OldCopy) needs { Updater, std.sys.Fs, MacOs } fails { UpdateFailed } {
+    try {
+        replace_installed(build, machine, prepared)?
+    } catch {
+        UpdateFailed { problem } => {
+            // Si no se pudo deshacer, la carpeta temporal guarda la única copia anterior.
+            if problem != .RollbackFailed { remove_staging(prepared.staging) }
+            fail UpdateFailed { problem }
+        }
+    }
+    defer remove_staging(prepared.staging)
+    if old == .Trash {
+        // Con su número de versión, para reconocerla en la Papelera.
+        let named = "${prepared.staging}/MacSweep ${build.version}.app"
+        let moved = try_rename(prepared.app, named)
+        let _ = trash_item_native(if moved { named } else { prepared.app.clone() })
+    }
+}
+
+fn replace_installed(build: AppBuild, machine: Machine, prepared: PreparedUpdate) needs { Updater } fails { UpdateFailed } {
+    if !is_newer(prepared.version, build.version) { fail UpdateFailed { problem: .NotNewer } }
+    if install_problem(build.path, 0) is .Some(problem) { fail UpdateFailed { problem } }
+    check_bundle(prepared.app, prepared.version, machine)?
+    swap_in(prepared.app, build.path, |path: str| -> bool {
+        try { check_bundle(path, prepared.version, machine)?; true } catch { UpdateFailed { .. } => false }
+    })?
+}
+
+fn try_rename(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Abre la app instalada cuando este proceso haya terminado.
+pub fn schedule_relaunch(installed: str) -> bool needs { Updater } {
+    Updater.spawn_relaunch(bytes_of(installed).view_of()) == 0
+}
+
+pub fn relaunch_after(pid: str) -> u8 needs { Updater } {
+    let n = try { std.num.parse_u64(pid)? } catch {
+        std.Malformed { .. } => return 2
+        std.Overflow { .. } => return 2
+    }
+    if Updater.open_after(n) == 0 { 0 } else { 1 }
+}
+
+/// `--verify-release <carpeta>`: la misma comprobación que hará la app instalada, con la clave
+/// pública de este paquete.
+pub fn verify_release(dir: str, config: UpdateConfig) -> Manifest needs { Updater, std.sys.Fs } fails { UpdateFailed } {
+    let data = read_small("$dir/latest.json", MAX_MANIFEST)?
+    let signature = read_small("$dir/latest.json.sig", MAX_SIGNATURE)?
+    let manifest = read_manifest(data, signature, config.public_key)?
+    check_zip("$dir/MacSweep.zip", manifest)?
+    move manifest
+}

@@ -1,0 +1,576 @@
+/// Pruebas del actualizador con carpetas temporales, claves desechables, paquetes de juguete y
+/// publicaciones locales (`file:`). No salen a internet ni tocan la Papelera.
+namespace macsweep
+
+priv fn sh(program: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn exit_ok(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    try { sh(program, args)?; true } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn app_plist(id: str, version: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>CFBundleIdentifier</key><string>$id</string>\n<key>CFBundleExecutable</key><string>MacSweep</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleShortVersionString</key><string>$version</string>\n</dict></plist>\n"
+}
+
+priv fn make_app(app: str, id: str, version: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all("$app/Contents/MacOS")?
+    std.sys.write_text("$app/Contents/Info.plist", app_plist(id, version))?
+    sh("/bin/cp", ["/usr/bin/true", "$app/Contents/MacOS/MacSweep"])?
+    sh("/usr/bin/codesign", ["--force", "--sign", "-", app.clone()])?
+}
+
+/// Clave desechable; devuelve la pública en el formato de la configuración.
+priv fn make_key(path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    sh("/usr/bin/openssl", ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", path.clone()])?
+    sh("/usr/bin/openssl", ["ec", "-in", path.clone(), "-pubout", "-outform", "DER", "-out", "$path.der"])?
+    let der = std.sys.Fs.read("$path.der")?
+    std.enc.base64_str(der.view_of()[der.len() - 65..der.len()], .Standard)
+}
+
+priv fn sign_feed(feed: str, key: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    sh("/usr/bin/openssl", ["dgst", "-sha256", "-sign", key.clone(), "-out", "$feed/latest.json.sig", "$feed/latest.json"])?
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?.len()
+}
+
+priv fn zip_hash(path: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/usr/bin/shasum")
+    for a in ["-a", "256", path.clone()] { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run(cmd)?
+    out.stdout[0..64].clone()
+}
+
+priv fn manifest_text(version: str, hash: str, size: u64, arm: str, intel: str) -> str {
+    "{\"version\":\"$version\",\"zip_sha256\":\"$hash\",\"zip_size\":$size,\"minimum_macos\":{\"arm64\":\"$arm\",\"x86_64\":\"$intel\"},\"notes\":\"Novedad\\nsegunda línea\",\"campo_futuro\":{\"x\":1}}"
+}
+
+/// Comprime lo que haya en `payload` (normalmente solo `MacSweep.app`) y publica `version` firmada.
+priv fn publish(feed: str, payload: str, version: str, key: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(feed)?
+    let _ = exit_ok("/bin/rm", ["-f", "$feed/MacSweep.zip"])
+    sh("/usr/bin/ditto", ["-c", "-k", payload.clone(), "$feed/MacSweep.zip"])?
+    let hash = zip_hash("$feed/MacSweep.zip")?
+    std.sys.write_text("$feed/latest.json", manifest_text(version, hash, file_size("$feed/MacSweep.zip")?, "11.0", "11.0"))?
+    sign_feed(feed, key)?
+}
+
+priv fn local_build(t: str, public_key: str) -> AppBuild {
+    AppBuild {
+        path: "$t/Apps/MacSweep.app"
+        version: "1.0.0"
+        config: .Some(UpdateConfig { base_url: "file://$t/feed", public_key: public_key.clone(), allow_local: true })
+    }
+}
+
+/// Instalada 1.0.0 en `t/Apps` y publicada 1.1.0 en `t/feed`. Devuelve la clave pública.
+priv fn update_fixture(t: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let public_key = make_key("$t/key.pem")?
+    make_app("$t/Apps/MacSweep.app", BUNDLE_ID, "1.0.0")?
+    make_app("$t/payload/MacSweep.app", BUNDLE_ID, "1.1.0")?
+    publish("$t/feed", "$t/payload", "1.1.0", "$t/key.pem")?
+    public_key
+}
+
+priv fn installed_version(t: str) -> str needs { std.sys.Fs, MacOs } {
+    let text = try { std.sys.Fs.read_text("$t/Apps/MacSweep.app/Contents/Info.plist")? } catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+    for v in ["1.0.0", "1.1.0"] {
+        if text.contains("<string>$v</string>") { return v.clone() }
+    }
+    ""
+}
+
+/// Lo que pasa al pulsar «Buscar» y «Actualizar»; devuelve el problema, si lo hay.
+priv fn attempt(build: AppBuild, machine: Machine) -> Option<UpdateProblem> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, MacOs, Updater } {
+    try {
+        let .Some(manifest) = check_for_update(build, machine)? else { return .Some(.NotNewer) }
+        let active = std.sync.Atomic.new(1u64)
+        let prepared = prepare_update(build, machine, manifest, active, 1, |_n: u64| -> () {})?
+        install_update(build, machine, prepared, .Discard)?
+        .None
+    } catch {
+        UpdateFailed { problem } => .Some(problem)
+    }
+}
+
+priv fn bad_bundle(p: Option<UpdateProblem>) -> bool {
+    p is .Some(.BadBundle(_))
+}
+
+test "las versiones mal escritas no son versiones y nunca se retrocede" {
+    assert parse_version("1.2.3") == .Some((1, 2, 3))
+    assert parse_version("0.10.0") == .Some((0, 10, 0))
+    for bad in ["", "1", "1.2", "1.2.3.4", "v1.2.3", "1.2.3 ", "1..3", "01.2.3", "1.2.-3", "1.2.3-beta", "1.2.3\n", "1.2.9999999", "١.2.3"] {
+        assert parse_version(bad) is .None
+    }
+    assert is_newer("1.10.0", "1.9.9")
+    assert is_newer("2.0.0", "1.99.99")
+    assert !is_newer("1.0.0", "1.0.0")
+    assert !is_newer("0.9.0", "1.0.0")
+    assert !is_newer("nueva", "1.0.0")
+    assert !is_newer("9.0.0", "")
+}
+
+test "las novedades son texto plano y acotado" {
+    assert plain_notes("  Hola\tmundo\r\nadiós  ") == "Holamundo\nadiós"
+    let long = ""
+    for _ in 0..3000 { long.push("áé") }
+    assert plain_notes(long).len() < 4010
+    assert plain_notes("a\u{202E}b") == "ab"
+}
+
+test "una actualizacion buena se descarga, se verifica y sustituye a la app" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs, Updater, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-upd-ok")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let public_key = update_fixture(t)?
+        let build = local_build(t, public_key)
+        let machine = read_machine()
+
+        let manifest = check_for_update(build, machine)?
+        let .Some(m) = manifest else { assert false; return }
+        assert m.version == "1.1.0"
+        assert m.notes == "Novedad\nsegunda línea"
+        let active = std.sync.Atomic.new(1u64)
+        let prepared = prepare_update(build, machine, m, active, 1, |_n: u64| -> () {})?
+        // Firma provisional distinta: hay que avisar de que se pierde el permiso.
+        assert prepared.resets_permission
+        assert installed_version(t) == "1.0.0"
+        install_update(build, machine, prepared, .Discard)?
+        assert installed_version(t) == "1.1.0"
+        assert exit_ok("/usr/bin/codesign", ["--verify", "--strict", build.path.clone()])
+        assert !std.sys.Fs.exists(prepared.staging)?
+        assert std.sys.Fs.list("$t/Apps")?.len() == 1
+    }
+}
+
+test "si la firma nueva cumple el requisito de la actual no se avisa" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs, Updater, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-upd-req")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let public_key = update_fixture(t)?
+        let req = "=designated => identifier \"$BUNDLE_ID\""
+        for app in ["$t/Apps/MacSweep.app", "$t/payload/MacSweep.app"] {
+            sh("/usr/bin/codesign", ["--force", "--sign", "-", "--identifier", BUNDLE_ID.clone(), "--requirements", req.clone(), app.clone()])?
+        }
+        publish("$t/feed", "$t/payload", "1.1.0", "$t/key.pem")?
+        let build = local_build(t, public_key)
+        let machine = read_machine()
+        let .Some(m) = check_for_update(build, machine)? else { assert false; return }
+        let active = std.sync.Atomic.new(1u64)
+        let prepared = prepare_update(build, machine, m, active, 1, |_n: u64| -> () {})?
+        assert !prepared.resets_permission
+        discard_update(prepared)
+        assert !std.sys.Fs.exists(prepared.staging)?
+        assert installed_version(t) == "1.0.0"
+    }
+}
+
+test "una firma ajena o un manifiesto cambiado no se aceptan" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs, Updater, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-upd-sig")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let public_key = update_fixture(t)?
+        let build = local_build(t, public_key)
+        let machine = read_machine()
+
+        let good = std.sys.Fs.read_text("$t/feed/latest.json")?
+        std.sys.write_text("$t/feed/latest.json", good.replace("1.1.0", "1.2.0"))?
+        assert attempt(build, machine) == .Some(.BadSignature)
+        std.sys.write_text("$t/feed/latest.json", "$good ")?
+        assert attempt(build, machine) == .Some(.BadSignature)
+
+        std.sys.write_text("$t/feed/latest.json", good)?
+        let _ = make_key("$t/otra.pem")?
+        sign_feed("$t/feed", "$t/otra.pem")?
+        assert attempt(build, machine) == .Some(.BadSignature)
+        std.sys.write_text("$t/feed/latest.json.sig", "no soy una firma")?
+        assert attempt(build, machine) == .Some(.BadSignature)
+
+        // Firmado de verdad, pero ilegible o con una versión mal escrita.
+        for text in ["esto no es json", "{\"version\":\"1.1.0\"}", good.replace("1.1.0", "1.1"), good.replace("1.1.0", "1.1.0; rm -rf /")] {
+            std.sys.write_text("$t/feed/latest.json", text)?
+            sign_feed("$t/feed", "$t/key.pem")?
+            assert attempt(build, machine) == .Some(.BadManifest)
+        }
+        assert installed_version(t) == "1.0.0"
+    }
+}
+
+test "un zip cambiado, truncado o mas grande de lo anunciado no se instala" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs, Updater, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-upd-zip")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let public_key = update_fixture(t)?
+        let build = local_build(t, public_key)
+        let machine = read_machine()
+        let zip = "$t/feed/MacSweep.zip"
+        let good = std.sys.Fs.read(zip)?
+
+        let changed = good.clone()
+        changed[changed.len() / 2] = if changed[changed.len() / 2] == 0 { 1 } else { 0 }
+        std.sys.Fs.write(zip, changed)?
+        assert attempt(build, machine) == .Some(.BadArchive)
+        std.sys.Fs.write(zip, good.slice(0, good.len() - 100))?
+        assert attempt(build, machine) == .Some(.BadArchive)
+        let longer = good.clone()
+        longer.push(0)
+        std.sys.Fs.write(zip, longer)?
+        assert attempt(build, machine) == .Some(.TooLarge)
+
+        // El hash coincide, pero no es un zip.
+        std.sys.write_text(zip, "esto no es un zip")?
+        std.sys.write_text("$t/feed/latest.json", manifest_text("1.1.0", zip_hash(zip)?, file_size(zip)?, "11.0", "11.0"))?
+        sign_feed("$t/feed", "$t/key.pem")?
+        assert attempt(build, machine) == .Some(.BadArchive)
+
+        std.sys.write_text("$t/feed/latest.json", manifest_text("1.1.0", zip_hash(zip)?, 900_000_000, "11.0", "11.0"))?
+        sign_feed("$t/feed", "$t/key.pem")?
+        assert attempt(build, machine) == .Some(.TooLarge)
+        std.sys.Fs.write("$t/feed/latest.json", Vec.filled(70_000, 32))?
+        assert attempt(build, machine) == .Some(.TooLarge)
+        assert installed_version(t) == "1.0.0"
+    }
+}
+
+test "la misma version o una anterior no se ofrecen" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs, Updater, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-upd-old")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let public_key = update_fixture(t)?
+        let build = local_build(t, public_key)
+        let machine = read_machine()
+        for version in ["1.0.0", "0.9.9"] {
+            publish("$t/feed", "$t/payload", version, "$t/key.pem")?
+            assert check_for_update(build, machine)? is .None
+        }
+        // Aunque alguien se salte la comprobación, preparar tampoco retrocede.
+        let old = Manifest { version: "0.9.9", zip_sha256: "", zip_size: 1, minimum_macos: MinimumMacos { arm64: "11.0", x86_64: "11.0" } }
+        let active = std.sync.Atomic.new(1u64)
+        let problem: UpdateProblem = try {
+            let _ = prepare_update(build, machine, old, active, 1, |_n: u64| -> () {})?
+            .NotConfigured
+        } catch {
+            UpdateFailed { problem } => problem
+        }
+        assert problem == .NotNewer
+    }
+}
+
+test "un paquete que no es el anunciado se rechaza" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs, Updater, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-upd-bundle")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let public_key = update_fixture(t)?
+        let build = local_build(t, public_key)
+        let machine = read_machine()
+        let app = "$t/payload/MacSweep.app"
+
+        // Otro identificador.
+        make_app(app, "org.example.impostor", "1.1.0")?
+        publish("$t/feed", "$t/payload", "1.1.0", "$t/key.pem")?
+        assert bad_bundle(attempt(build, machine))
+        // La versión de dentro no es la del manifiesto.
+        make_app(app, BUNDLE_ID, "1.0.5")?
+        publish("$t/feed", "$t/payload", "1.1.0", "$t/key.pem")?
+        assert bad_bundle(attempt(build, machine))
+        // Contenido añadido después de firmar.
+        make_app(app, BUNDLE_ID, "1.1.0")?
+        std.sys.write_text("$app/Contents/Info.plist", app_plist(BUNDLE_ID, "1.1.0").replace("APPL", "BNDL"))?
+        publish("$t/feed", "$t/payload", "1.1.0", "$t/key.pem")?
+        assert bad_bundle(attempt(build, machine))
+        // Un enlace que apunta fuera del paquete.
+        make_app(app, BUNDLE_ID, "1.1.0")?
+        sh("/bin/ln", ["-s", "/etc/hosts", "$app/Contents/fuera"])?
+        publish("$t/feed", "$t/payload", "1.1.0", "$t/key.pem")?
+        assert bad_bundle(attempt(build, machine))
+        // Algo más dentro del zip.
+        sh("/bin/rm", ["$app/Contents/fuera"])?
+        std.sys.write_text("$t/payload/LEEME", "x")?
+        publish("$t/feed", "$t/payload", "1.1.0", "$t/key.pem")?
+        assert bad_bundle(attempt(build, machine))
+        assert installed_version(t) == "1.0.0"
+    }
+}
+
+test "un Mac que no puede ejecutar la version no la instala" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs, Updater, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-upd-mac")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let public_key = update_fixture(t)?
+        let build = local_build(t, public_key)
+        let zip = "$t/feed/MacSweep.zip"
+        std.sys.write_text("$t/feed/latest.json", manifest_text("1.1.0", zip_hash(zip)?, file_size(zip)?, "15.0", ""))?
+        sign_feed("$t/feed", "$t/key.pem")?
+        assert attempt(build, Machine { arm: false, macos: "13.6.1" }) == .Some(.UnsupportedMac(""))
+        assert attempt(build, Machine { arm: true, macos: "14.7" }) == .Some(.UnsupportedMac("15.0"))
+        assert installed_version(t) == "1.0.0"
+        assert attempt(build, Machine { arm: true, macos: "15.0" }) is .None
+    }
+}
+
+test "si la sustitucion falla a medias queda la app anterior entera" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs, Updater, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-upd-half")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let public_key = update_fixture(t)?
+        let build = local_build(t, public_key)
+        let machine = read_machine()
+
+        // Ya intercambiadas, la comprobación posterior falla: se deshace.
+        let rejected: UpdateProblem = try {
+            swap_in("$t/payload/MacSweep.app", build.path, |_p: str| -> bool { false })?
+            .NotConfigured
+        } catch {
+            UpdateFailed { problem } => problem
+        }
+        assert rejected == .Rejected
+        assert installed_version(t) == "1.0.0"
+        assert exit_ok("/usr/bin/codesign", ["--verify", "--strict", build.path.clone()])
+
+        let active = std.sync.Atomic.new(1u64)
+        let .Some(m) = check_for_update(build, machine)? else { assert false; return }
+        // Carpeta sin permiso de escritura entre descargar e instalar.
+        let first = prepare_update(build, machine, m, active, 1, |_n: u64| -> () {})?
+        sh("/bin/chmod", ["u-w", "$t/Apps"])?
+        let locked: UpdateProblem = try {
+            install_update(build, machine, first, .Discard)?
+            .NotConfigured
+        } catch {
+            UpdateFailed { problem } => problem
+        }
+        sh("/bin/chmod", ["u+w", "$t/Apps"])?
+        assert locked == .NoPermission
+        assert installed_version(t) == "1.0.0"
+        // La descarga preparada se ha estropeado antes de instalar.
+        let second = prepare_update(build, machine, m, active, 1, |_n: u64| -> () {})?
+        std.sys.write_text("${second.app}/Contents/Info.plist", app_plist(BUNDLE_ID, "1.1.0").replace("APPL", "BNDL"))?
+        let broken: UpdateProblem = try {
+            install_update(build, machine, second, .Discard)?
+            .NotConfigured
+        } catch {
+            UpdateFailed { problem } => problem
+        }
+        assert broken is .BadBundle(_)
+        assert installed_version(t) == "1.0.0"
+        assert !std.sys.Fs.exists(second.staging)?
+
+        // Cancelar a mitad no deja nada.
+        let cancelled = std.sync.Atomic.new(0u64)
+        let stopped: UpdateProblem = try {
+            let _ = prepare_update(build, machine, m, cancelled, 1, |_n: u64| -> () {})?
+            .NotConfigured
+        } catch {
+            UpdateFailed { problem } => problem
+        }
+        assert stopped == .Cancelled
+    }
+}
+
+test "desde un sitio donde no se puede instalar se explica antes de descargar" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs, Updater } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-upd-where")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        make_app("$t/AppTranslocation/x/MacSweep.app", BUNDLE_ID, "1.0.0")?
+        make_app("$t/MacSweep.app", BUNDLE_ID, "1.0.0")?
+        assert install_problem("$t/AppTranslocation/x/MacSweep.app", 0) == .Some(.Translocated)
+        assert install_problem("/System/Applications/Calculator.app", 0) == .Some(.ReadOnly)
+        assert install_problem("$t/MacSweep.app", 0) is .None
+        assert install_problem("$t/MacSweep.app", 1_000_000_000_000_000) is .Some(.NoSpace(_))
+        assert install_problem("", 0) == .Some(.NotInstalled)
+        assert install_problem(t, 0) == .Some(.NotInstalled)
+        sh("/bin/chmod", ["u-w", t.clone()])?
+        let locked = install_problem("$t/MacSweep.app", 0)
+        sh("/bin/chmod", ["u+w", t.clone()])?
+        assert locked == .Some(.NoPermission)
+    }
+}
+
+test "solo https; sin conexion y sin configuracion se explican" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs, Updater, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let machine = read_machine()
+        for (url, local) in [("http://127.0.0.1:1/x", false), ("file:///private/tmp/x", false), ("http://example.invalid/x", true), ("ftp://example.invalid/x", true), ("", false)] {
+            let build = AppBuild { version: "1.0.0", config: .Some(UpdateConfig { base_url: url.clone(), public_key: "x", allow_local: local }) }
+            assert attempt(build, machine) == .Some(.InsecureAddress)
+        }
+        // Puerto cerrado en este mismo Mac.
+        let offline = AppBuild { version: "1.0.0", config: .Some(UpdateConfig { base_url: "https://127.0.0.1:1/x", public_key: "x" }) }
+        assert attempt(offline, machine) == .Some(.Offline)
+        assert attempt(AppBuild { version: "1.0.0" }, machine) == .Some(.NotConfigured)
+    }
+}
+
+priv fn idle_state() -> AppState {
+    let st = AppState.new("/Users/ana", .Light, false, VolumeStats { container_total: 1, container_free: 1, valid: 1 }, 0)
+    st.permission = .PartialAccepted
+    st.build = AppBuild { path: "/Applications/MacSweep.app", version: "1.0.0", config: .Some(UpdateConfig { base_url: "https://example.invalid", public_key: "x" }) }
+    st
+}
+
+priv fn offered() -> Manifest {
+    Manifest { version: "1.1.0", zip_sha256: "", zip_size: 10, minimum_macos: MinimumMacos {} }
+}
+
+priv fn ready(resets: bool) -> PreparedUpdate {
+    PreparedUpdate { staging: "", app: "", version: "1.1.0", resets_permission: resets }
+}
+
+test "sin configuracion el boton no pide ningun trabajo" {
+    let st = idle_state()
+    st.build = AppBuild { path: "/Applications/MacSweep.app", version: "1.0.0" }
+    st.handle_msg(.OpenUpdates)
+    st.handle_msg(.CheckForUpdates)
+    assert st.update is .Idle
+    assert st.pending_jobs.is_empty()
+}
+
+test "nada se comprueba solo: abrir el panel no pide trabajos" {
+    let st = idle_state()
+    st.handle_msg(.OpenUpdates)
+    assert st.pending_jobs.is_empty()
+    st.handle_msg(.CheckForUpdates)
+    assert st.update is .Checking
+    assert st.pending_jobs.len() == 1
+}
+
+test "con un analisis o una limpieza en curso no se actualiza" {
+    let st = idle_state()
+    st.update = .Available(offered())
+    st.scanning = true
+    st.handle_msg(.StartUpdate)
+    assert st.update is .Available(_)
+    st.scanning = false
+    st.trash_ui = .Moving
+    st.handle_msg(.StartUpdate)
+    assert st.update is .Available(_)
+    st.trash_ui = .Idle
+    st.closing_app = "/Applications/Nota.app"
+    st.handle_msg(.StartUpdate)
+    assert st.update is .Available(_)
+    st.closing_app = ""
+    st.update = .Ready(ready(true))
+    st.trash_ui = .Preparing
+    st.handle_msg(.InstallUpdate)
+    assert st.update is .Ready(_)
+    assert st.pending_jobs.is_empty()
+}
+
+test "la descarga acaba en aviso o en instalacion, y durante ella no se analiza" {
+    let st = idle_state()
+    st.update_open = true
+    st.update = .Available(offered())
+    st.handle_msg(.StartUpdate)
+    assert st.update is .Downloading { .. }
+    st.apply_done(.UpdatePrepared { gen: st.update_gen, prepared: .Some(ready(true)), problem: .None })
+    assert st.update is .Ready(_)
+    st.pending_jobs = []
+    st.handle_msg(.InstallUpdate)
+    assert st.update is .Installing(_)
+    assert st.pending_jobs.len() == 1
+    st.handle_msg(.CloseUpdates)
+    assert st.update_open
+    st.handle_msg(.StartFullScan)
+    assert !st.scanning
+    st.apply_done(.UpdateInstalled { problem: .None, relaunching: true })
+    assert st.quit_requested
+
+    // Si la firma se conserva se instala sin preguntar.
+    let kept = idle_state()
+    kept.update = .Available(offered())
+    kept.handle_msg(.StartUpdate)
+    kept.apply_done(.UpdatePrepared { gen: kept.update_gen, prepared: .Some(ready(false)), problem: .None })
+    assert kept.update is .Installing(_)
+}
+
+test "cancelar la descarga descarta lo que llegue despues" {
+    let st = idle_state()
+    st.update = .Available(offered())
+    st.handle_msg(.StartUpdate)
+    let gen = st.update_gen
+    st.pending_jobs = []
+    st.handle_msg(.CloseUpdates)
+    assert st.update is .Idle
+    assert st.pending_jobs.len() == 1
+    st.apply_done(.UpdatePrepared { gen, prepared: .Some(ready(false)), problem: .None })
+    assert st.update is .Idle
+    assert st.pending_jobs.len() == 2
+    assert !st.quit_requested
+}
+
+priv fn run_script(root: str, base: Vec<str>, script: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let all = base.clone()
+    all.push("/bin/sh")
+    all.push("$root/scripts/$script")
+    for a in args { all.push(a.clone()) }
+    exit_ok("/usr/bin/env", all)
+}
+
+test "los scripts crean la clave fuera del proyecto y publican algo que la app acepta" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs, Updater } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-upd-rel")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let root = std.sys.cwd()?
+        let base: Vec<str> = [
+            "MACSWEEP_KEY_DIR=$t/claves"
+            "MACSWEEP_UPDATE_CONF=$t/update.conf"
+            "MACSWEEP_VERSION_FILE=$t/VERSION"
+            "MACSWEEP_DIST=$t/dist"
+            "MACSWEEP_PREBUILT_BIN=/usr/bin/true"
+            "MACSWEEP_SIGN_IDENTITY=ninguna-de-pruebas"
+        ]
+        let url = "https://example.invalid/releases/latest/download"
+        std.sys.write_text("$t/VERSION", "1.0.0\n")?
+        assert !run_script(root, base, "release.sh", ["1.1.0"])
+        assert !run_script(root, base, "setup-updates.sh", ["http://example.invalid/x"])
+        assert !run_script(root, base, "setup-updates.sh", ["https://example.invalid/x y"])
+        assert run_script(root, base, "setup-updates.sh", [url.clone()])
+        let key = std.sys.Fs.read_text("$t/claves/update-key.pem")?
+        assert exit_ok("/bin/sh", ["-c", "[ \"$(stat -f %Lp \"$0\")\" = 600 ] && [ \"$(stat -f %Lp \"$1\")\" = 700 ]", "$t/claves/update-key.pem", "$t/claves"])
+        // Repetirlo no cambia la clave.
+        assert run_script(root, base, "setup-updates.sh", [url.clone()])
+        assert std.sys.Fs.read_text("$t/claves/update-key.pem")? == key
+
+        for bad in ["1.1", "v1.1.0", "1.1.0\n2", "0.9.0", "../1.1.0"] { assert !run_script(root, base, "release.sh", [bad.clone()]) }
+        std.sys.write_text("$t/largas.txt", std.text.from_utf8_lossy(Vec.filled(4_100, 97u8).view_of()))?
+        assert !run_script(root, base, "release.sh", ["1.1.0", "$t/largas.txt"])
+        std.sys.write_text("$t/notas.txt", "- Arreglos \"varios\" \\ y más\n-segunda\n")?
+        assert run_script(root, base, "release.sh", ["1.1.0", "$t/notas.txt"])
+        assert std.sys.Fs.read_text("$t/VERSION")? == "1.1.0\n"
+        assert std.sys.Fs.list("$t/dist/release")?.len() == 3
+
+        let conf = std.sys.Fs.read_text("$t/update.conf")?
+        let public_key = ""
+        for line in conf.lines() {
+            if line.starts_with("public_key=") { public_key = line[11..line.len()].clone() }
+        }
+        let m = verify_release("$t/dist/release", UpdateConfig { base_url: url.clone(), public_key })?
+        assert m.version == "1.1.0"
+        assert m.notes == "- Arreglos \"varios\" \\ y más\n-segunda"
+        assert m.minimum_macos.arm64 == "15.0"
+        assert m.minimum_macos.x86_64 == "13.0"
+        let plist = "$t/dist/MacSweep.app/Contents/Info.plist"
+        assert exit_ok("/usr/bin/plutil", ["-extract", "MacSweepUpdateKey", "raw", plist.clone()])
+        assert !exit_ok("/usr/bin/plutil", ["-extract", "MacSweepUpdateAllowLoopback", "raw", plist.clone()])
+    }
+}

@@ -1,0 +1,51 @@
+/// Registro local en formato JSONL de elementos movidos a la Papelera por MacSweep.
+/// Usa `O_APPEND` con permisos `0600` (nunca reescribe el archivo entero ni se rompe con tabuladores o UTF-8 antiguo).
+namespace macsweep
+
+pub struct TrashLogEntry {
+    pub timestamp_sec: u64
+    pub source_path: str
+    pub trash_path: str
+    pub bytes: u64
+    pub group: str
+}
+
+pub fn history_log_path(home_raw: str) -> str {
+    let home = normalize_home(home_raw)
+    "$home/Library/Application Support/MacSweep/history.jsonl"
+}
+
+pub fn format_log_jsonl(entry: TrashLogEntry) -> str {
+    let src = escape_json_str(entry.source_path)
+    let dst = escape_json_str(entry.trash_path)
+    let grp = escape_json_str(entry.group)
+    "{\"ts\":${entry.timestamp_sec},\"bytes\":${entry.bytes},\"group\":\"$grp\",\"source\":\"$src\",\"trash\":\"$dst\"}\n"
+}
+
+priv fn escape_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let bytes: [u8] = std.bytes.of_str(s).view_of()
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        match b {
+            34 => out.push_str("\\\"")
+            92 => out.push_str("\\\\")
+            9 => out.push_str("\\t")
+            10 => out.push_str("\\n")
+            13 => out.push_str("\\r")
+            _ => if b < 32 { out.push_str(" ") } else { out.push_byte(b) }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn append_trash_log(home_raw: str, entry: TrashLogEntry) -> bool needs { std.sys.Fs, MacOs } {
+    let home = normalize_home(home_raw)
+    if home == "" || !home.starts_with("/") { return false }
+    let dir = "$home/Library/Application Support/MacSweep"
+    let ok_dir = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok_dir { return false }
+    let path = history_log_path(home)
+    let line = format_log_jsonl(entry)
+    append_log_line_native(path, line)
+}

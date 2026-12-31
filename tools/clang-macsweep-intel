@@ -1,0 +1,31 @@
+#!/bin/bash
+# Compilador para la parte Intel (macOS 13+). El nombre debe empezar por `clang-`: Blood lo exige para LTO.
+#  1. Blood fija macOS 15 como mínimo; aquí se baja a 13 (último sistema de un iMac de 2017).
+#  2. La librería Metal precompilada de Blood UI puede dibujar texto e imágenes invisibles en Macs
+#     Intel con Radeon; se fuerza a compilar los shaders al arrancar. Adaptado de leech (MIT).
+set -euo pipefail
+compiler=${MACSWEEP_CC:-/usr/bin/clang}
+args=()
+metal=""
+for a in "$@"; do
+    case "$a" in
+        *-apple-macosx15.0) a="${a%15.0}13.0" ;;
+        */mac/metal_mac.m) metal="$a" ;;
+    esac
+    args+=("$a")
+done
+[ -n "$metal" ] || exec "$compiler" "${args[@]}"
+
+guard='if (memcmp(digest, ui_metallib_source_hash, sizeof(digest)) == 0)'
+if ! grep -Fq "$guard" "$metal"; then
+    echo "No se encuentra la comprobación de la librería Metal precompilada en Blood UI" >&2
+    exit 1
+fi
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+sed "s/$guard/if (0 \&\& memcmp(digest, ui_metallib_source_hash, sizeof(digest)) == 0)/" "$metal" > "$scratch/metal_mac.m"
+# Superposición virtual: la caché de paquetes de Blood no se modifica.
+printf '{"version":0,"use-external-names":false,"roots":[{"type":"file","name":"%s","external-contents":"%s"}]}\n' \
+    "$metal" "$scratch/metal_mac.m" > "$scratch/overlay.json"
+[ -z "${MACSWEEP_CC_LOG:-}" ] || echo "metal sin precompilar" >> "$MACSWEEP_CC_LOG"
+"$compiler" -ivfsoverlay "$scratch/overlay.json" "${args[@]}"

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Icono original de MacSweep: un disco dividido en porciones y un destello de limpieza. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="fondo" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b86e8"/>
+      <stop offset="1" stop-color="#1a4a94"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#fondo)"/>
+  <!-- Anillo de almacenamiento: centro (490, 534), radio exterior 250, interior 130. -->
+  <path fill="#ffffff" d="M490 284 A250 250 0 0 1 740 534 L620 534 A130 130 0 0 0 490 404 Z"/>
+  <path fill="#9ec5ff" d="M740 546 A250 250 0 0 1 392 764 L439 654 A130 130 0 0 0 620 546 Z"/>
+  <path fill="#5f9df2" d="M381 759 A250 250 0 0 1 478 284 L484 404 A130 130 0 0 0 433 651 Z"/>
+  <!-- Destello. -->
+  <path fill="#ffffff" d="M728 196 Q746 278 828 296 Q746 314 728 396 Q710 314 628 296 Q710 278 728 196 Z"/>
+</svg>

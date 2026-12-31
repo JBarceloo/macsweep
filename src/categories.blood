@@ -1,0 +1,428 @@
+/// Tabla única de categorías mutuamente excluyentes para el volumen Data
+/// y detector conservador de cachés limpiables (lista blanca + inspección de subárbol).
+namespace macsweep
+
+pub const CATEGORY_COUNT: u64 = 6
+
+@derive(Copy, Eq)
+pub enum DiskCategory {
+    Apps
+    Personal
+    AppData
+    OtherUsers
+    SystemTech
+    Trash
+}
+
+pub const ALL_CATEGORIES: [DiskCategory; 6] = [
+    .Apps
+    .Personal
+    .AppData
+    .OtherUsers
+    .SystemTech
+    .Trash
+]
+
+pub fn DiskCategory.ix(c: DiskCategory) -> u64 {
+    match c {
+        .Apps => 0
+        .Personal => 1
+        .AppData => 2
+        .OtherUsers => 3
+        .SystemTech => 4
+        .Trash => 5
+    }
+}
+
+pub fn DiskCategory.label(c: DiskCategory) -> str {
+    match c {
+        .Apps => "Aplicaciones"
+        .Personal => "Archivos personales"
+        .AppData => "Datos y archivos de apps"
+        .OtherUsers => "Otros usuarios"
+        .SystemTech => "Sistema y archivos técnicos"
+        .Trash => "Papelera"
+    }
+}
+
+pub fn DiskCategory.description(c: DiskCategory) -> str {
+    match c {
+        .Apps => "Programas instalados en Aplicaciones."
+        .Personal => "Escritorio, Documentos, Descargas, Fotos, Vídeos, Música e iCloud Drive."
+        .AppData => "La carpeta Biblioteca: datos, ajustes y cachés de tus apps."
+        .OtherUsers => "Carpetas de otras cuentas de usuario y archivos compartidos."
+        .SystemTech => "Archivos internos de macOS, herramientas de desarrollo y carpetas ocultas."
+        .Trash => "Elementos ya movidos a la Papelera que aún ocupan espacio hasta vaciarla."
+    }
+}
+
+pub struct TopContributor {
+    pub node: u32
+    pub path: str
+    pub title: str
+    pub explanation: str
+    pub bytes: u64
+    pub category: DiskCategory
+}
+
+@derive(Copy, Eq)
+pub enum CacheTier {
+    Safe
+    Review
+}
+
+pub struct CacheCandidate {
+    pub node: u32
+    pub path: str
+    pub title: str
+    pub explanation: str
+    pub bytes: u64
+    pub tier: CacheTier
+    pub is_dir: bool
+}
+
+pub struct SpaceBreakdown {
+    pub totals: [u64; 6] = [0; 6]
+    pub scanned_total: u64 = 0
+    pub safe_caches_bytes: u64 = 0
+    pub review_caches_bytes: u64 = 0
+    pub top_system_items: Vec<TopContributor> = []
+    pub cache_candidates: Vec<CacheCandidate> = []
+}
+
+pub fn SpaceBreakdown.sum_categories(b: SpaceBreakdown) -> u64 {
+    let sum: u64 = 0
+    for c in ALL_CATEGORIES { sum += b.totals[c.ix()] }
+    sum
+}
+
+/// Partición recursiva exacta del árbol `Disk`: cada byte cae en UNA sola categoría,
+/// garantizando `sum_categories() == d.bytes(0) + d.moved_to_trash_bytes`.
+pub fn compute_breakdown_with_running(d: Disk, home_raw: str, running_apps: std.Set<str>) -> SpaceBreakdown {
+    let home = normalize_home(home_raw)
+    let out = SpaceBreakdown { scanned_total: d.bytes(0) + d.moved_to_trash_bytes }
+    partition_node(d, 0, home, mut out)
+    if d.moved_to_trash_bytes > 0 {
+        out.totals[DiskCategory.Trash.ix()] += d.moved_to_trash_bytes
+    }
+    out.top_system_items = collect_top_system_contributors(d, home, 10)
+    out.cache_candidates = collect_cache_candidates_with_running(d, home, running_apps)
+    for c in out.cache_candidates {
+        match c.tier {
+            .Safe => out.safe_caches_bytes += c.bytes
+            .Review => out.review_caches_bytes += c.bytes
+        }
+    }
+    out
+}
+
+priv fn partition_node(d: Disk, node: u32, home: str, mut out: SpaceBreakdown) {
+    if !d.nodes[node.to_u64()].seen { return }
+    let bytes = d.bytes(node)
+    if bytes == 0 { return }
+    let p = d.usual_path_of(node)
+
+    if is_mixed_container(p, home) && d.is_dir(node) {
+        let kids_sum: u64 = 0
+        let k = d.nodes[node.to_u64()].first
+        while k != NONE {
+            if d.nodes[k.to_u64()].seen {
+                kids_sum += d.bytes(k)
+                partition_node(d, k, home, mut out)
+            }
+            k = d.nodes[k.to_u64()].next
+        }
+        let loose = bytes.saturating_sub(kids_sum)
+        if loose > 0 {
+            let fallback = if home != "" && p == "$home/Library" { DiskCategory.AppData } else { DiskCategory.SystemTech }
+            out.totals[fallback.ix()] += loose
+        }
+        return
+    }
+
+    let cat = classify_usual_path(p, home)
+    out.totals[cat.ix()] += bytes
+}
+
+priv fn is_mixed_container(usual: str, home: str) -> bool {
+    if usual == "/" || usual == "/Users" { return true }
+    if home != "" && (usual == home || usual == "$home/Library") { return true }
+    false
+}
+
+/// Regla ordenada de clasificación para cualquier ruta que no sea un contenedor mixto.
+pub fn classify_usual_path(usual: str, home: str) -> DiskCategory {
+    if home != "" {
+        if usual == "$home/.Trash" || usual.starts_with("$home/.Trash/") { return .Trash }
+        if usual == "$home/Applications" || usual.starts_with("$home/Applications/") { return .Apps }
+        if is_personal_home_path(usual, home) { return .Personal }
+        if usual == "$home/Library/Mobile Documents" || usual.starts_with("$home/Library/Mobile Documents/") ||
+            usual == "$home/Library/CloudStorage" || usual.starts_with("$home/Library/CloudStorage/") {
+            return .Personal
+        }
+        if usual == "$home/Library" || usual.starts_with("$home/Library/") { return .AppData }
+        if usual.starts_with("$home/") { return .SystemTech }
+    }
+    if usual == "/Applications" || usual.starts_with("/Applications/") { return .Apps }
+    if usual == "/Library" || usual.starts_with("/Library/") { return .AppData }
+    if usual == "/Users/Shared" || usual.starts_with("/Users/Shared/") { return .OtherUsers }
+    if usual.starts_with("/Users/") && (home == "" || (usual != home && !usual.starts_with("$home/"))) {
+        return .OtherUsers
+    }
+    .SystemTech
+}
+
+priv fn is_personal_home_path(usual: str, home: str) -> bool {
+    if !usual.starts_with("$home/") { return false }
+    let rel = usual[home.len()..usual.len()].clone()
+    for folder in ["/Desktop", "/Documents", "/Downloads", "/Pictures", "/Movies", "/Music", "/Public"] {
+        if rel == folder || rel.starts_with("$folder/") { return true }
+    }
+    false
+}
+
+/// Etiqueta y explicación en lenguaje humano para los mayores responsables de Datos y Sistema.
+pub fn describe_system_folder(usual: str, home: str) -> (str, str) {
+    if home != "" && usual.starts_with("$home/") {
+        let rel = usual[home.len()..usual.len()].clone()
+        match rel {
+            "/Library/Caches" => return ("Cachés de tus aplicaciones", "Archivos temporales que las apps vuelven a crear si se borran.")
+            "/Library/Application Support" => return ("Datos guardados por tus apps", "Datos internos, extensiones y copias guardadas por tus apps.")
+            "/Library/Containers" => return ("Datos privados de tus apps", "El espacio propio de cada app, con sus documentos y ajustes.")
+            "/Library/Group Containers" => return ("Datos compartidos entre apps", "Datos compartidos por suites como Microsoft Office o grupos de apps.")
+            "/Library/Developer" => return ("Herramientas de Xcode y simuladores", "Simuladores de iOS y compilaciones temporales de Xcode.")
+            "/Library/Logs" => return ("Registros de diagnóstico", "Archivos de registro generados por las apps para depurar errores.")
+            "/Library/Mail" => return ("Correo descargado", "Copias locales de correos y adjuntos de la app Mail.")
+            "/Library/Messages" => return ("Adjuntos de Mensajes", "Fotos, vídeos y archivos recibidos en la app Mensajes.")
+            "/Library/Application Support/MobileSync" => return ("Copias de seguridad de iPhone/iPad", "Backups locales de dispositivos iOS guardados en este Mac.")
+            "/Developer" => return ("Proyectos de desarrollo", "Repositorios, compilaciones y entornos de trabajo.")
+            "/.ollama" | "/.lmstudio" => return ("Modelos de IA locales", "Archivos grandes de modelos de inteligencia artificial descargados.")
+            "/.Trash" => return ("Papelera", "Archivos eliminados que siguen ocupando espacio hasta vaciar la Papelera.")
+            _ => {}
+        }
+    }
+    match usual {
+        "/Library/Caches" => ("Cachés compartidas del Mac", "Cachés compartidas por el sistema y apps instaladas para todos los usuarios.")
+        "/Library/Application Support" => ("Datos de apps para todo el Mac", "Recursos compartidos por aplicaciones instaladas en el Mac.")
+        "/Library/Developer" => ("Herramientas de desarrollo del sistema", "Herramientas de línea de comandos y componentes de Xcode.")
+        "/private/var" => ("Datos internos de macOS", "Memoria virtual, bases de datos y archivos internos gestionados por macOS.")
+        "/opt" | "/usr/local" => ("Herramientas instaladas por Terminal", "Paquetes y utilidades instalados fuera de Aplicaciones.")
+        _ => (last_path_name(usual), "Carpeta del sistema o de aplicaciones en tu volumen de datos.")
+    }
+}
+
+priv fn last_path_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { path.clone() } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn collect_top_system_contributors(d: Disk, home: str, limit: u64) -> Vec<TopContributor> {
+    let targets: Vec<str> = []
+    if home != "" {
+        for sub in [
+            "$home/Library/Caches"
+            "$home/Library/Application Support"
+            "$home/Library/Containers"
+            "$home/Library/Group Containers"
+            "$home/Library/Developer"
+            "$home/Library/Logs"
+            "$home/Library/Mail"
+            "$home/Library/Messages"
+            "$home/Developer"
+            "$home/.ollama"
+            "$home/.lmstudio"
+        ] {
+            targets.push(sub.clone())
+        }
+    }
+    for sys in ["/Library/Caches", "/Library/Application Support", "/Library/Developer", "/private/var", "/opt", "/usr/local"] {
+        targets.push(sys.clone())
+    }
+
+    let items: Vec<TopContributor> = []
+    for path in targets {
+        if d.find_by_usual_path(path) is .Some(node) {
+            let bytes = d.bytes(node)
+            if bytes >= 10_000_000 {
+                let (title, explanation) = describe_system_folder(path, home)
+                let category = classify_usual_path(path, home)
+                items.push(TopContributor { node, path: path.clone(), title, explanation, bytes, category })
+            }
+        }
+    }
+    items.sort_by { (a: TopContributor, b: TopContributor) -> Ordering => b.bytes.cmp(a.bytes) }
+    if items.len() > limit { items.slice(0, limit) } else { items }
+}
+
+/// Detector conservador de cachés limpiables:
+/// - Si el análisis fue cancelado (`d.cancelled`), devuelve lista vacía por seguridad.
+/// - Si una carpeta quedó incompleta (`incomplete`), nunca entra en `.Safe` (baja a `.Review`).
+/// - Si la app propietaria está abierta (`running_apps`), baja a `.Review` avisando al usuario.
+/// - Excluye por completo `com.apple.*`, `JetBrains` (`LocalHistory`), `llama.cpp`/modelos IA,
+///   `MobileSync`, `CloudKit`, `SyncedPreferences`, `node_modules`, `/Library/Caches`.
+pub fn collect_cache_candidates_with_running(d: Disk, home_raw: str, running_apps: std.Set<str>) -> Vec<CacheCandidate> {
+    let home = normalize_home(home_raw)
+    let out: Vec<CacheCandidate> = []
+    if home == "" || d.cancelled { return out }
+
+    if d.find_by_usual_path("$home/Library/Caches") is .Some(caches_node) {
+        for child in d.children_sorted(caches_node) {
+            let bytes = d.bytes(child)
+            if bytes < 1_000_000 { continue }
+            let name = d.name(child)
+            if is_excluded_cache_name(name) { continue }
+            let flags = d.flags(child)
+            if (flags & FLAG_HAS_LOCAL_HISTORY) != 0 { continue }
+            let incomplete = d.nodes[child.to_u64()].incomplete
+            let is_running = cache_belongs_to_running_app(name, running_apps)
+            let has_sensitive_state = (flags & (FLAG_HAS_CACHE_STORAGE | FLAG_HAS_SQLITE)) != 0
+            let is_known_safe = is_known_safe_cache(name) && !has_sensitive_state && !incomplete && !is_running
+            let tier = if is_known_safe { CacheTier.Safe } else { CacheTier.Review }
+            let friendly = friendly_cache_name(name)
+            let explanation = if is_running {
+                "La aplicación está abierta ahora mismo. Ciérrala antes de limpiar esta caché."
+            } else if incomplete {
+                "Carpeta escaneada solo parcialmente. Revísala antes de limpiar."
+            } else if is_known_safe {
+                "Archivos temporales que la aplicación vuelve a crear si los necesita."
+            } else if has_sensitive_state {
+                "Contiene datos locales o archivos web guardados. Revísala antes de limpiar."
+            } else {
+                "Caché no verificada como 100 % regenerable. Revísala antes de limpiar."
+            }
+            out.push(CacheCandidate {
+                node: child
+                path: d.usual_path_of(child)
+                title: "Caché de $friendly"
+                explanation
+                bytes
+                tier
+                is_dir: d.is_dir(child)
+            })
+        }
+    }
+
+    if d.find_by_usual_path("$home/Library/Logs") is .Some(logs_node) {
+        for child in d.children_sorted(logs_node) {
+            let bytes = d.bytes(child)
+            if bytes < 1_000_000 { continue }
+            let name = d.name(child)
+            if is_excluded_cache_name(name) { continue }
+            let flags = d.flags(child)
+            if (flags & FLAG_HAS_LOCAL_HISTORY) != 0 { continue }
+            let incomplete = d.nodes[child.to_u64()].incomplete
+            let has_state = (flags & (FLAG_HAS_CACHE_STORAGE | FLAG_HAS_SQLITE)) != 0
+            let tier = if !incomplete && !has_state { CacheTier.Safe } else { CacheTier.Review }
+            let friendly = friendly_cache_name(name)
+            out.push(CacheCandidate {
+                node: child
+                path: d.usual_path_of(child)
+                title: "Registros de $friendly"
+                explanation: "Archivos de diagnóstico de la app; se pueden mover a la Papelera sin perder datos."
+                bytes
+                tier
+                is_dir: d.is_dir(child)
+            })
+        }
+    }
+
+    if d.find_by_usual_path("$home/Downloads") is .Some(dl_node) {
+        for child in d.children_sorted(dl_node) {
+            if d.is_dir(child) { continue }
+            let bytes = d.bytes(child)
+            if bytes < 5_000_000 { continue }
+            let name = d.name(child)
+            let lower = std.text.ascii_lower_str(name)
+            if lower.ends_with(".dmg") || lower.ends_with(".pkg") {
+                out.push(CacheCandidate {
+                    node: child
+                    path: d.usual_path_of(child)
+                    title: "Instalador: $name"
+                    explanation: "Si ya instalaste esta app, normalmente ya no necesitas el instalador."
+                    bytes
+                    tier: .Review
+                    is_dir: false
+                })
+            }
+        }
+    }
+
+    if d.find_by_usual_path("$home/Library/Saved Application State") is .Some(saved_node) {
+        for child in d.children_sorted(saved_node) {
+            let bytes = d.bytes(child)
+            if bytes < 5_000_000 { continue }
+            let name = d.name(child)
+            if is_excluded_cache_name(name) { continue }
+            let friendly = friendly_cache_name(name)
+            out.push(CacheCandidate {
+                node: child
+                path: d.usual_path_of(child)
+                title: "Estado de ventanas de $friendly"
+                explanation: "Recuerda qué ventanas estaban abiertas; no borra documentos ni ajustes."
+                bytes
+                tier: .Review
+                is_dir: d.is_dir(child)
+            })
+        }
+    }
+
+    out.sort_by { (a: CacheCandidate, b: CacheCandidate) -> Ordering => b.bytes.cmp(a.bytes) }
+    out
+}
+
+/// Comprueba si una carpeta de caché corresponde a una app actualmente abierta.
+pub fn cache_belongs_to_running_app(cache_name: str, running_apps: std.Set<str>) -> bool {
+    if running_apps.is_empty() { return false }
+    let lower = std.text.ascii_lower_str(cache_name)
+    if running_apps.contains(lower) { return true }
+    match lower {
+        "google" => running_apps.contains("com.google.chrome")
+        "firefox" | "mozilla" => running_apps.contains("org.mozilla.firefox")
+        "bravesoftware" => running_apps.contains("com.brave.browser")
+        "microsoft edge" => running_apps.contains("com.microsoft.edgemac")
+        _ => false
+    }
+}
+
+/// Traduce identificadores técnicos conocidos a nombres claros para personas no técnicas.
+pub fn friendly_cache_name(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    match lower {
+        "com.spotify.client" => "Spotify"
+        "google" | "com.google.chrome" => "Google Chrome"
+        "firefox" | "mozilla" => "Firefox"
+        "bravesoftware" | "com.brave.browser" => "Brave"
+        "microsoft edge" => "Microsoft Edge"
+        "com.tinyspeck.slackmacgap" => "Slack"
+        "com.hnc.discord" => "Discord"
+        "us.zoom.xos" => "Zoom"
+        "com.figma.desktop" => "Figma"
+        "com.microsoft.vscode.shipit" => "Actualizaciones de VS Code"
+        "company.thebrowser.browser" => "Arc"
+        "com.linear" => "Linear"
+        _ => name.clone()
+    }
+}
+
+/// Lista blanca conservadora de cachés regenerables conocidas bajo `~/Library/Caches`.
+pub fn is_known_safe_cache(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    match lower {
+        "google" | "firefox" | "mozilla" | "bravesoftware" | "microsoft edge" |
+        "com.spotify.client" | "com.tinyspeck.slackmacgap" | "com.hnc.discord" |
+        "us.zoom.xos" | "com.figma.desktop" | "com.microsoft.vscode.shipit" |
+        "com.google.chrome" | "company.thebrowser.browser" | "homebrew" |
+        "pip" | "uv" | "yarn" | "pnpm" | "go-build" | "node-gyp" |
+        "com.operasoftware.opera" | "com.brave.browser" | "com.linear" => true
+        _ => lower.ends_with(".shipit")
+    }
+}
+
+pub fn is_excluded_cache_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower == "" || lower.starts_with(".") || lower.starts_with("com.apple.") ||
+        lower.contains(".com.apple.") || lower == "jetbrains" || lower == "llama.cpp" ||
+        lower == "ollama" || lower == "lmstudio" || lower == "huggingface" ||
+        lower == "cloudkit" || lower == "familycircle" || lower == "passkit" ||
+        lower == "cachestorage" || lower == "syncedpreferences" || lower == "mobilesync"
+}

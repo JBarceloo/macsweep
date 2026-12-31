@@ -1,0 +1,69 @@
+/// Lectura del historial `history.jsonl` de lo que MacSweep movió a la Papelera.
+namespace macsweep
+
+/// Cuántos movimientos, los más recientes, se enseñan.
+pub const HISTORY_LIMIT: u64 = 300
+
+@derive(std.Json)
+pub struct LogLine {
+    pub ts: u64
+    pub bytes: u64
+    pub group: str
+    pub source: str
+    pub trash: str
+}
+
+@derive(Copy, Eq)
+pub enum HistoryState {
+    InTrash
+    Gone
+    Unknown
+}
+
+pub struct HistoryItem {
+    pub ts: u64
+    pub when: str = ""
+    pub source_path: str
+    pub trash_path: str
+    pub bytes: u64
+    pub state: HistoryState = .Unknown
+}
+
+/// Del más reciente al más antiguo. Una línea rota o a medias se salta sin afectar al resto.
+pub fn parse_history(text: str) -> Vec<HistoryItem> {
+    let lines = text.lines()
+    let out: Vec<HistoryItem> = []
+    let n = lines.len()
+    for i in 0..n {
+        let line = lines[n - 1 - i]
+        if line.trim() == "" { continue }
+        let row = try { std.json.decode<LogLine>(line)? } catch { std.json.Bad { .. } => continue }
+        if row.source == "" { continue }
+        out.push(HistoryItem { ts: row.ts, source_path: row.source.clone(), trash_path: row.trash.clone(), bytes: row.bytes })
+        if out.len() >= HISTORY_LIMIT { break }
+    }
+    out
+}
+
+/// Sin ruta conocida en la Papelera, o sin permiso para mirarla, no se afirma nada.
+pub fn history_state(trash_path: str) -> HistoryState needs { std.os.Libc } {
+    if trash_path == "" { return .Unknown }
+    match probe_path(trash_path) {
+        .Missing => .Gone
+        .Unreadable => .Unknown
+        .Present | .Symlink => .InTrash
+    }
+}
+
+/// `.None` si el registro existe pero no se puede leer.
+pub fn load_history(home: str) -> Option<Vec<HistoryItem>> needs { std.sys.Fs, std.os.Libc, MacOs } {
+    let path = history_log_path(home)
+    if probe_path(path) == .Missing { return .Some([]) }
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    let items = parse_history(std.text.from_utf8_lossy(raw.view_of()))
+    for i in 0..items.len() {
+        items[i].state = history_state(items[i].trash_path)
+        items[i].when = format_date(items[i].ts)
+    }
+    .Some(move items)
+}

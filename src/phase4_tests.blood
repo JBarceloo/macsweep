@@ -1,0 +1,475 @@
+/// Pruebas de la Fase 4. Todo ocurre en carpetas temporales con dobles de las acciones del
+/// sistema: nunca se toca la Papelera real, ni se cierra o descarga nada de verdad.
+namespace macsweep
+
+struct FakeCfg {
+    home: str
+    trash_dir: str
+    /// Rutas acabadas así fallan con `fail_kind` (1 fallo, 2 cancelado, 3 Automatización, 4 timeout, 5 permiso).
+    fail_suffix: str = ""
+    fail_kind: u64 = 0
+    /// Ruta de un proceso abierto; "" si no hay ninguno.
+    running_path: str = ""
+    truncated: bool = false
+    /// `terminate` consigue cerrar la app.
+    closes: bool = false
+    /// Finder movió el elemento pero no dijo adónde.
+    unknown_dest: bool = false
+    bootout_ok: bool = true
+}
+
+layer FakeSys(cfg: view FakeCfg, log: view std.sync.Channel<str>, move closed: std.sync.Atomic<u64>): UninstallSys needs { std.os.Libc } {
+    fn running_apps() -> RunningAppsInfo {
+        let info = RunningAppsInfo { truncated: cfg.truncated }
+        if cfg.running_path != "" && closed.load(.Acquire) == 0 { info.paths.push(cfg.running_path.clone()) }
+        info
+    }
+    fn trash(path: str, use_finder: bool) -> TrashOutcome {
+        let how = if use_finder { "finder" } else { "trash" }
+        let _ = log.try_send("$how ${path[cfg.home.len()..path.len()]}")
+        if cfg.fail_suffix != "" && path.ends_with(cfg.fail_suffix) {
+            return match cfg.fail_kind {
+                2 => .Cancelled
+                3 => .AutomationDenied("-1743")
+                4 => .TimedOut("-1712")
+                5 => .PermissionDenied("sin permiso")
+                _ => .Failed("fallo simulado")
+            }
+        }
+        let dest = "${cfg.trash_dir}/${path.replace("/", "_")}"
+        let moved = try { std.os.rename(path, dest)?; true } catch { std.os.Errno { .. } => false }
+        if !moved { return .Failed("no se pudo renombrar") }
+        if cfg.unknown_dest && use_finder { .Moved("") } else { .Moved(dest) }
+    }
+    fn terminate(bundle_id: str, app_path: str, timeout_ms: u32) -> bool {
+        let _ = log.try_send("terminate")
+        if cfg.closes { closed.store(1, .Release) }
+        cfg.closes
+    }
+    fn bootout(label: str) -> bool {
+        let _ = log.try_send("bootout $label")
+        cfg.bootout_ok
+    }
+}
+
+fn execute_with(plan: UninstallPlan, cfg: view FakeCfg, log: view std.sync.Channel<str>) -> TrashReport needs { std.os.Libc, std.sys.Fs, MacOs } {
+    provide { FakeSys(cfg, log, std.sync.Atomic.new(0u64)) } { execute_uninstall(plan, cfg.home, 1_700_000_000) }
+}
+
+/// Ejecuta `plan` con los dobles y devuelve el informe y las acciones en orden.
+fn run_fake(plan: UninstallPlan, cfg: FakeCfg) -> (TrashReport, Vec<str>) needs { std.os.Libc, std.sys.Fs, MacOs } {
+    let log: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer (move log).release()
+    let report = execute_with(plan, cfg, log)
+    let calls: Vec<str> = []
+    while log.try_recv() is .Ok(line) { calls.push(line) }
+    (report, calls)
+}
+
+fn close_with(app: InstalledApp, cfg: view FakeCfg, log: view std.sync.Channel<str>) -> str needs { std.os.Libc } {
+    provide { FakeSys(cfg, log, std.sync.Atomic.new(0u64)) } { close_app(app, 10) }
+}
+
+fn exists_at(path: str) -> bool needs { std.os.Libc } {
+    probe_path(path) != .Missing
+}
+
+/// Casa temporal con una app en `~/Applications`, un agente y restos de varias clases.
+fn make_fixture(t: str) -> InstalledApp needs { std.sys.Fs, std.sys.Process, std.os.Libc, MacOs } fails { std.sys.IoError, std.sys.Nonzero } {
+    let home = "$t/home"
+    let lib = "$home/Library"
+    make_bundle("$home/Applications/Nota.app", "zz.example.nota", [])?
+    make_dirs([
+        "$t/trash", "$lib/LaunchAgents"
+        "$lib/Caches/zz.example.nota", "$lib/Logs/zz.example.nota", "$lib/WebKit/zz.example.nota"
+        "$lib/Containers/zz.example.nota/Data/Library/Preferences"
+        "$lib/Application Support/zz.example.nota/User"
+        "$t/Library/Preferences"
+    ])?
+    std.sys.write_text("$lib/Containers/zz.example.nota/Data/Library/Preferences/zz.example.nota.plist", "ajustes")?
+    std.sys.write_text("$lib/Application Support/zz.example.nota/User/settings.json", "{}")?
+    std.sys.Fs.make_dir_all("$lib/Preferences")?
+    std.sys.write_text("$lib/Preferences/zz.example.nota.plist", "x")?
+    std.sys.write_text("$t/Library/Preferences/zz.example.nota.plist", "x")?
+    write_agent("$lib/LaunchAgents/zz.example.nota.plist", "zz.example.nota", ["$home/Applications/Nota.app/Contents/MacOS/bin"])?
+    app_named(discover(t, RunningAppsInfo {}), "Nota")
+}
+
+fn cfg_for(t: str) -> FakeCfg {
+    FakeCfg { home: "$t/home", trash_dir: "$t/trash" }
+}
+
+fn plan_for(app: InstalledApp, mode: UninstallMode, t: str) -> UninstallPlan needs { std.os.Libc } fails { PlanRefused } {
+    build_uninstall_plan(app, mode, "$t/home", RunningAppsInfo {})?
+}
+
+fn refused(app: InstalledApp, mode: UninstallMode, t: str, running: RunningAppsInfo) -> bool needs { std.os.Libc } {
+    let built = try build_uninstall_plan(app, mode, "$t/home", running)
+    built.is_err()
+}
+
+fn leftover_paths(lib: str) -> Vec<str> {
+    [
+        "$lib/LaunchAgents/zz.example.nota.plist"
+        "$lib/Caches/zz.example.nota"
+        "$lib/Logs/zz.example.nota"
+        "$lib/WebKit/zz.example.nota"
+        "$lib/Containers/zz.example.nota"
+        "$lib/Application Support/zz.example.nota"
+        "$lib/Preferences/zz.example.nota.plist"
+    ]
+}
+
+test "Eliminar todo mueve primero la app, luego descarga el agente y mueve los restos" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f4a")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let app = make_fixture(t)?
+        let plan = plan_for(app, .DeleteAll, t)?
+        assert plan.agents.len() == 1
+        let (report, calls) = run_fake(plan, cfg_for(t))
+        assert report.failed_count == 0
+        assert report.moved_count == 8
+        assert calls[0] == "trash /Applications/Nota.app"
+        assert calls[1] == "bootout zz.example.nota"
+        assert calls.len() == 9
+        for p in leftover_paths("$t/home/Library") { assert !exists_at(p) }
+        // Lo de `/Library` requiere administrador: ni está en el plan ni se mueve.
+        assert exists_at("$t/Library/Preferences/zz.example.nota.plist")
+        let admin = for k in report.kept { if k.needs_admin { break true } } else { false }
+        assert admin
+    }
+}
+
+test "si la app no se mueve no se toca ningún resto ni el agente" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f4b")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let app = make_fixture(t)?
+        let plan = plan_for(app, .DeleteAll, t)?
+        for kind in 1u64..=5 {
+            let cfg = cfg_for(t)
+            cfg.fail_suffix = "/Nota.app"
+            cfg.fail_kind = kind
+            let (report, calls) = run_fake(plan, cfg)
+            assert report.moved_count == 0
+            assert report.failed_count == 1
+            assert calls == ["trash /Applications/Nota.app"]
+            assert exists_at(plan.app.path)
+            for p in leftover_paths("$t/home/Library") { assert exists_at(p) }
+        }
+    }
+}
+
+test "una app abierta después de preparar el plan no se mueve" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f4c")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let app = make_fixture(t)?
+        let plan = plan_for(app, .DeleteAll, t)?
+        let open = cfg_for(t)
+        open.running_path = "${app.path}/Contents/MacOS/other"
+        let unknown = cfg_for(t)
+        unknown.truncated = true
+        for cfg in [open, unknown] {
+            let (report, calls) = run_fake(plan, cfg)
+            assert calls.is_empty()
+            assert report.moved_count == 0
+            assert report.failed_count == 1
+            assert exists_at(app.path)
+        }
+        // El ejecutable del agente del plan no bloquea: se descarga después de mover la app.
+        let agent_only = cfg_for(t)
+        agent_only.running_path = plan.agents[0].program.clone()
+        let (report, _) = run_fake(plan, agent_only)
+        assert report.failed_count == 0
+        assert refused(app, .DeleteAll, t, RunningAppsInfo { truncated: true })
+    }
+}
+
+test "un elemento sustituido desde el plan no se mueve" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f4d")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let app = make_fixture(t)?
+        let caches = "$t/home/Library/Caches/zz.example.nota"
+        let plan = plan_for(app, .DeleteAll, t)?
+        std.os.rename(caches, "$t/old-cache")?
+        make_dirs([caches.clone()])?
+        let (report, _) = run_fake(plan, cfg_for(t))
+        assert report.failed_count == 1
+        assert report.failures[0].path == caches
+        assert exists_at(caches)
+    }
+}
+
+test "una app sustituida por otra o por un enlace deja los restos intactos" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f4e")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let app = make_fixture(t)?
+        let plan = plan_for(app, .DeleteAll, t)?
+        std.os.rename(app.path, "$t/Real.app")?
+        run_tool("/bin/ln", ["-s", "$t/Real.app", app.path.clone()])?
+        let (report, calls) = run_fake(plan, cfg_for(t))
+        assert calls.is_empty()
+        assert report.failed_count == 1
+        for p in leftover_paths("$t/home/Library") { assert exists_at(p) }
+        assert refused(app, .DeleteAll, t, RunningAppsInfo {})
+        let linked = app_named(discover(t, RunningAppsInfo {}), "Nota")
+        assert linked.is_symlink
+        assert uninstall_block(linked) is .Some(_)
+    }
+}
+
+test "Conservar mis ajustes: sandbox y Electron mantienen sus ajustes aunque estén marcados" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f4f")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let app = make_fixture(t)?
+        let lib = "$t/home/Library"
+        let (report, _) = run_fake(plan_for(app, .KeepData, t)?, cfg_for(t))
+        assert report.failed_count == 0
+        assert report.moved_count == 4
+        for gone in [app.path.clone(), "$lib/Caches/zz.example.nota", "$lib/Logs/zz.example.nota", "$lib/LaunchAgents/zz.example.nota.plist"] {
+            assert !exists_at(gone)
+        }
+        for kept in [
+            "$lib/Containers/zz.example.nota/Data/Library/Preferences/zz.example.nota.plist"
+            "$lib/Application Support/zz.example.nota/User/settings.json"
+            "$lib/Preferences/zz.example.nota.plist"
+            "$lib/WebKit/zz.example.nota"
+        ] {
+            assert exists_at(kept)
+        }
+    }
+}
+
+test "Conservar mis ajustes: una suite con grupos compartidos no pierde ninguno" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f4g")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let home = "$t/home"
+        make_bundle("$home/Applications/Texto.app", "zz.suite.texto", ["TEAM.zz.suite", "TEAM.zz.texto"])?
+        make_bundle("$home/Applications/Hoja.app", "zz.suite.hoja", ["TEAM.zz.suite"])?
+        let groups = "$home/Library/Group Containers"
+        make_dirs(["$t/trash", "$groups/TEAM.zz.suite", "$groups/TEAM.zz.texto", "$home/Library/Caches/zz.suite.texto"])?
+        let app = app_named(discover(t, RunningAppsInfo {}), "Texto")
+        for mode in [UninstallMode.KeepData, UninstallMode.DeleteAll] {
+            let plan = plan_for(app, mode, t)?
+            for item in plan.leftovers { assert !item.path.ends_with("/TEAM.zz.suite") }
+        }
+        let (report, _) = run_fake(plan_for(app, .KeepData, t)?, cfg_for(t))
+        assert report.failed_count == 0
+        assert exists_at("$groups/TEAM.zz.suite")
+        assert exists_at("$groups/TEAM.zz.texto")
+        assert exists_at("$home/Applications/Hoja.app")
+    }
+}
+
+fn entry(path: str) -> PlannedItem needs { std.os.Libc } {
+    let .Some((dev, ino, is_dir)) = inspect_for_plan(path) else {
+        assert false
+        return PlannedItem { path: path.clone(), is_dir: true, bytes: 0, dev: 0, ino: 0, group: "", reason: "" }
+    }
+    PlannedItem { path: path.clone(), is_dir, bytes: 1, dev, ino, group: "prueba", reason: "prueba" }
+}
+
+test "un plan manipulado con rutas anidadas no alcanza lo que hay que conservar" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f4h")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let app = make_fixture(t)?
+        let lib = "$t/home/Library"
+        let kept = "$lib/Application Support/zz.example.nota"
+        make_dirs(["$lib/Caches/zz.example.nota/Precious", "$lib/Caches/other"])?
+        let plan = plan_for(app, .KeepData, t)?
+        plan.conserved.push("$lib/Caches/zz.example.nota/precious")
+        plan.leftovers = [
+            entry(kept)
+            entry("$kept/User/settings.json")
+            entry("$lib/Application Support")
+            entry("$lib/Containers/zz.example.nota")
+            entry("$lib/Caches/zz.example.nota")
+            entry("$lib/Caches/other")
+        ]
+        plan.agents = []
+        let (report, calls) = run_fake(plan, cfg_for(t))
+        assert calls == ["trash /Applications/Nota.app", "trash /Library/Caches/other"]
+        assert report.moved_count == 2
+        assert exists_at("$kept/User/settings.json")
+        assert exists_at("$lib/Caches/zz.example.nota/Precious")
+    }
+}
+
+test "una ruta de /Library nunca se mueve aunque se cuele en el plan" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f4i")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let app = make_fixture(t)?
+        let plan = plan_for(app, .DeleteAll, t)?
+        plan.leftovers = [entry("$t/Library/Preferences/zz.example.nota.plist")]
+        // Aun sin la lista de conservados, la zona autorizada lo rechaza.
+        plan.conserved = []
+        plan.agents = []
+        let (report, calls) = run_fake(plan, cfg_for(t))
+        assert calls == ["trash /Applications/Nota.app"]
+        assert report.failed_count == 1
+        assert !is_authorized_root("/Library/Caches/zz.example.nota", "$t/home", .AppUninstall)
+        assert !is_authorized_root("/Library/LaunchAgents/zz.example.nota.plist", "$t/home", .AppUninstall)
+    }
+}
+
+test "un fallo en un resto se informa y los demás continúan" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f4j")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let app = make_fixture(t)?
+        let plan = plan_for(app, .DeleteAll, t)?
+        let cfg = cfg_for(t)
+        cfg.fail_suffix = "/Caches/zz.example.nota"
+        cfg.fail_kind = 5
+        cfg.bootout_ok = false
+        std.sys.Fs.make_dir_all("$t/gone")?
+        // Un resto que ya no está no es un fallo.
+        std.os.rename("$t/home/Library/Logs/zz.example.nota", "$t/gone/logs")?
+        let (report, _) = run_fake(plan, cfg)
+        assert report.failed_count == 1
+        assert report.failures[0].needs_admin
+        assert report.moved_count == 6
+        assert report.warnings.len() == 1
+        assert !exists_at("$t/home/Library/Preferences/zz.example.nota.plist")
+    }
+}
+
+test "un destino desconocido de Finder nunca cuenta como liberado" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f4k")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let app = make_fixture(t)?
+        app.is_root_owned = true
+        let plan = plan_for(app, .DeleteAll, t)?
+        assert plan.app.use_finder
+        let cfg = cfg_for(t)
+        cfg.unknown_dest = true
+        let (report, calls) = run_fake(plan, cfg)
+        assert calls[0] == "finder /Applications/Nota.app"
+        assert report.moved[0].trash_path == ""
+        let tally = tally_trash([report.moved[0].clone()])
+        assert tally.unknown == 1
+        assert tally.freed_bytes == 0
+    }
+}
+
+test "con dos copias solo se mueve la app elegida" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f4l")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let _ = make_fixture(t)?
+        make_bundle("$t/Applications/Nota.app", "zz.example.nota", [])?
+        let app = for a in discover(t, RunningAppsInfo {}) {
+            if a.path == "$t/home/Applications/Nota.app" { break a.clone() }
+        } else { InstalledApp { name: "", bundle_id: "", version: "", path: "" } }
+        // Ni siquiera con restos colados en la app se llevan los datos compartidos.
+        app.related.push(AppRelatedFile { path: "$t/home/Library/Caches/zz.example.nota", is_dir: true, role: .Cache, confidence: .BundleIdExact, reason: "x", selected: true })
+        let plan = plan_for(app, .DeleteAll, t)?
+        assert plan.leftovers.is_empty()
+        let (report, calls) = run_fake(plan, cfg_for(t))
+        assert calls == ["trash /Applications/Nota.app"]
+        assert report.moved_count == 1
+        assert exists_at("$t/home/Library/Caches/zz.example.nota")
+    }
+}
+
+test "Cerrar app pide el cierre y se detiene si sigue abierta" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = InstalledApp { name: "Nota", bundle_id: "zz.example.nota", version: "", path: "/Applications/Nota.app" }
+        for closes in [false, true] {
+            let cfg = FakeCfg { home: "/x", trash_dir: "/x", running_path: "/Applications/Nota.app/Contents/MacOS/bin", closes }
+            let log: std.sync.Channel<str> = std.sync.Channel.unbounded()
+            defer (move log).release()
+            let message = close_with(app, cfg, log)
+            assert (message == "") == closes
+            let asked = log.try_recv()
+            assert asked.is_ok()
+        }
+    }
+}
+
+test "sin poder revisarlo todo no se ofrece Eliminar todo y los bloqueos explican por qué" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f4m")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let app = make_fixture(t)?
+        app.data_incomplete = true
+        assert !app.allows_delete_all()
+        assert effective_mode(app, .DeleteAll) == .KeepData
+        assert refused(app, .DeleteAll, t, RunningAppsInfo {})
+        assert !refused(app, .KeepData, t, RunningAppsInfo {})
+        app.needs_official_uninstaller = true
+        assert uninstall_block(app) is .Some(_)
+        assert refused(app, .KeepData, t, RunningAppsInfo {})
+    }
+}
+
+fn two_apps(bytes: u64) -> Vec<InstalledApp> {
+    let a = InstalledApp { name: "A", bundle_id: "zz.example.a", version: "", path: "/Applications/A.app", app_bytes: .Some(bytes) }
+    a.related = [AppRelatedFile { path: "/Users/ana/Library/Caches/zz.example.a", is_dir: true, role: .Cache, confidence: .BundleIdExact, reason: "x", selected: true }]
+    let b = InstalledApp { name: "B", bundle_id: "zz.example.b", version: "", path: "/Applications/B.app", app_bytes: .Some(50) }
+    [a, b]
+}
+
+test "las casillas van por ruta, sobreviven a recargas y el plan abierto no cambia" {
+    let st = AppState.new("/Users/ana", .Light, false, VolumeStats { valid: 1 }, 0)
+    let cache = "/Users/ana/Library/Caches/zz.example.a"
+    st.apply_done(.InstalledAppsLoaded(two_apps(100)))
+    st.handle_msg(.SelectApp(app_key("/Applications/A.app")))
+    st.handle_msg(.ToggleAppItem(app_key(cache)))
+    st.apply_done(.InstalledAppsLoaded(two_apps(1)))
+    assert st.selected_app_path == "/Applications/A.app"
+    let chosen = app_with_choices(st.installed_apps[st.app_index_of_key(app_key("/Applications/A.app")) ?? 0], st.app_choices)
+    assert !chosen.related[0].selected
+    let split = split_leftovers(chosen, .DeleteAll, "/Users/ana")
+    assert split.queued.is_empty()
+    assert split.kept.len() == 1
+
+    st.handle_msg(.SetUninstallMode(.KeepData))
+    st.handle_msg(.OpenUninstall(app_key("/Applications/A.app")))
+    assert st.trash_ui is .Preparing
+    let plan = UninstallPlan {
+        ident: chosen
+        mode: .KeepData
+        app: PlannedItem { path: "/Applications/A.app", is_dir: true, bytes: 1, dev: 1, ino: 1, group: "Aplicación", reason: "" }
+    }
+    st.apply_done(.UninstallPlanned { gen: st.scan_gen, plan })
+    st.handle_msg(.SelectApp(app_key("/Applications/B.app")))
+    st.handle_msg(.SetUninstallMode(.DeleteAll))
+    let frozen = if st.trash_ui is .ConfirmingUninstall { plan, .. } {
+        plan.mode == .KeepData && plan.app.path == "/Applications/A.app"
+    } else { false }
+    assert frozen
+    st.handle_msg(.ConfirmUninstall)
+    assert st.trash_ui is .Moving
+    st.apply_done(.TrashCompleted { gen: st.scan_gen, report: TrashReport {
+        app_name: "A"
+        app_path: "/Applications/A.app"
+        moved_count: 1
+        moved: [MovedRecord { source_path: "/Applications/A.app", trash_path: "/Users/ana/.Trash/A.app", bytes: 1 }]
+    }, volume: st.account.stats })
+    assert st.installed_apps.len() == 1
+    assert st.loading_apps
+    assert st.shows_uninstall_result()
+}

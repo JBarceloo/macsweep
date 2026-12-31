@@ -1,0 +1,571 @@
+/// Vista 4: Desinstalador de aplicaciones. Lista a la izquierda; a la derecha el detalle con los
+/// dos modos y las casillas, o el resultado. La confirmación se monta en el stack raíz.
+namespace macsweep
+
+pub fn draw_uninstaller(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    v.row("un_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+        v.col("un_t", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("un_title", "Desinstalar aplicaciones", text_style(mut v, 24.0, ui.FACE_BOLD, pal.text))
+            v.text(
+                "un_sub",
+                "Quita una app y lo que deja atrás. Todo va a la Papelera y siempre te preguntamos antes.",
+                text_style(mut v, 13.5, ui.FACE_REGULAR, pal.muted),
+            )
+        }
+        button(
+            mut v,
+            "un_reload",
+            if s.loading_apps { "Buscando apps…" } else { "Actualizar lista" },
+            ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.loading_apps },
+            s.theme,
+            .RefreshApps,
+        )
+    }
+
+    if s.loading_apps && s.installed_apps.is_empty() {
+        ui.kit.callout(mut v, "un_load", .Info, "Analizando aplicaciones", "Leyendo paquetes en Aplicaciones y sus archivos asociados…", s.theme)
+        return
+    }
+
+    if s.installed_apps.is_empty() && !s.shows_uninstall_result() {
+        ui.kit.empty_state(
+            mut v,
+            "un_empty",
+            "app.badge",
+            "Sin aplicaciones listadas",
+            "Pulsa «Actualizar lista» para inspeccionar tus aplicaciones instaladas.",
+            "Buscar aplicaciones",
+            s.theme,
+            .Some(.RefreshApps),
+        )
+        return
+    }
+
+    // Dos columnas con desplazamiento independiente: lista fija y detalle flexible.
+    v.row("un_split", ui.Box { w: .Fill, h: .Fill, gap: 14.0, align: .Start }) { mut v =>
+        draw_app_list_column(s, pal, mut v)
+        draw_app_detail_column(s, pal, mut v)
+    }
+}
+
+pub const APP_LIST_W: f32 = 240.0
+
+/// «Calculando…» mientras falte medir y el análisis siga; nunca un 0 B inventado (A1).
+pub fn app_size_label(s: AppState, known: u64, unmeasured: bool) -> str {
+    if !unmeasured { return "aprox. ${size_text(known)}" }
+    if s.scanning { return "Calculando…" }
+    if known == 0 { "Sin medir" } else { "al menos ${size_text(known)}" }
+}
+
+priv fn draw_app_list_column(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    v.col("un_list_col", ui.Box { w: .Fixed(APP_LIST_W), h: .Fill, gap: 8.0 }) { mut v =>
+        let box_st = v.style(ui.Style {
+            bg: .Some(pal.surface)
+            border_w: 1.0
+            border: .Some(ui.Color.with_alpha(pal.subtle, 0.8))
+            radius: 8.0
+            pad: ui.Insets { left: 8.0, top: 0.0, right: 4.0, bottom: 0.0, specified: true }
+        })
+        v.row("un_search_box", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, style: box_st }) { mut v =>
+            let glass = v.style(ui.Style { color: .Some(pal.muted) })
+            v.icon_styled("un_search_ico", "magnifyingglass", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { pt_size: 13.0 }, glass)
+            v.decorative()
+            // El marco lo pone la caja; el campo va sin fondo ni borde propios.
+            let bare = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                color: .Some(pal.text)
+                radius: 6.0
+                pad: ui.Insets { left: 2.0, top: 6.0, right: 4.0, bottom: 6.0, specified: true }
+            })
+            v.field("un_search", "Buscar aplicación", s.app_search, ui.FieldSpec { style: bare }) { move text => Msg.SearchApps(text) }
+        }
+        ui.kit.segments(mut v, "un_sort", ["Tamaño", "Nombre"], if s.app_sort == .Name { 1u64 } else { 0u64 }, APP_LIST_W, s.theme) { ix => Msg.SetAppSort(ix) }
+        let visible = s.visible_apps()
+        let count_label = if visible.len() == s.installed_apps.len() {
+            "${visible.len()} aplicaciones"
+        } else {
+            "${visible.len()} de ${s.installed_apps.len()} aplicaciones"
+        }
+        v.text("un_cnt", count_label, text_style(mut v, 12.0, ui.FACE_SEMIBOLD, pal.muted))
+        v.scroll("un_list_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            for idx in visible {
+                let app = s.installed_apps[idx]
+                let selected = s.selected_app_path == app.path && !s.shows_uninstall_result()
+                let bg: Option<ui.Color> = if selected { .Some(ui.Color.with_alpha(pal.accent, 0.16)) } else { .None }
+                let hover = ui.Color.with_alpha(pal.text, 0.05)
+                let st = v.style(ui.Style {
+                    bg
+                    hover_bg: .Some(hover)
+                    radius: 8.0
+                    pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                })
+                let id = app_key(app.path)
+                let key = "app_row_$id"
+                v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: st }) { mut v =>
+                    v.on_click(.SelectApp(id))
+                    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                    v.describe_label("${app.name}, ${app_size_label(s, app.total_bytes(), app.has_unmeasured())}")
+                    v.icon("${key}_ico", app.path, ui.Size { w: 28.0, h: 28.0 }, ui.IconSpec { kind: .File, pt_size: 28.0, tint: .Native })
+                    v.col("${key}_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.text("${key}_n", ui.tokens.fit(app.name, 24, .Middle), text_style(mut v, 13.0, ui.FACE_SEMIBOLD, pal.text))
+                        v.text("${key}_s", app_size_label(s, app.total_bytes(), app.has_unmeasured()), text_style(mut v, 11.5, ui.FACE_REGULAR, pal.muted))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// «hasta X»: los tamaños son un máximo (clones APFS); lo que falte medir se dice.
+pub fn upto_label(s: AppState, known: u64, unmeasured: bool) -> str {
+    if !unmeasured { return "hasta ${size_text(known)}" }
+    if s.scanning { return "calculando…" }
+    if known == 0 { "sin medir" } else { "al menos ${size_text(known)}" }
+}
+
+priv fn draw_app_detail_column(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    v.col("un_det_col", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        if s.shows_uninstall_result() {
+            draw_uninstall_result(s, pal, mut v)
+            return
+        }
+        let .Some(sel) = s.selected_app() else { return }
+        let app = app_with_choices(s.installed_apps[sel], s.app_choices)
+        let mode = effective_mode(app, s.uninstall_mode)
+        let id = app_key(app.path)
+
+        v.scroll("un_det_scroll_$id", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            draw_app_header(s, app, pal, mut v)
+            draw_app_warnings(s, app, pal, mut v)
+            if uninstall_block(app) is .None {
+                if app_only_reason(app) == "" { draw_mode_picker(s, app, mode, pal, mut v) }
+                draw_app_items(s, app, mode, pal, mut v)
+            }
+        }
+        draw_action_bar(s, app, mode, pal, mut v)
+    }
+}
+
+priv fn wrapped(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color) {
+    let st = text_style(mut v, size, ui.FACE_REGULAR, color)
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+priv fn draw_app_header(s: AppState, app: InstalledApp, pal: ui.Theme, mut v: ui.View<Msg>) {
+    ui.kit.card_toned(mut v, "un_det_hdr", .Elevated, s.theme) { mut v =>
+        v.col("un_dh_c", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.row("un_dh_top", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.icon("un_det_ico", app.path, ui.Size { w: 40.0, h: 40.0 }, ui.IconSpec { kind: .File, pt_size: 40.0, tint: .Native })
+                v.col("un_dh_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("un_dh_n", ui.tokens.fit(app.name, 30, .Middle), text_style(mut v, 17.0, ui.FACE_BOLD, pal.text))
+                    let ver = if app.version != "" { "Versión ${app.version}" } else { "" }
+                    v.text("un_dh_v", ver, text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
+                }
+                button(mut v, "un_dh_det", if s.show_app_details { "Ocultar detalles" } else { "Ver detalles" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .ToggleAppDetails)
+            }
+            v.col("un_badges", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Start }) { mut v =>
+                if app.is_running { ui.kit.badge(mut v, "b_run", "Abierta ahora", .Warn, s.theme) }
+                if app.running_unknown && !app.is_running { ui.kit.badge(mut v, "b_runu", "No sabemos si está abierta", .Warn, s.theme) }
+                if (app.is_root_owned || app.is_other_user) && uninstall_block(app) is .None { ui.kit.badge(mut v, "b_root", "Pedirá tu contraseña de macOS", .Neutral, s.theme) }
+                if app.has_duplicate_id { ui.kit.badge(mut v, "b_dup", "Varias copias instaladas", .Warn, s.theme) }
+            }
+        }
+    }
+}
+
+priv fn draw_app_warnings(s: AppState, app: InstalledApp, pal: ui.Theme, mut v: ui.View<Msg>) {
+    if uninstall_block(app) is .Some(b) {
+        ui.kit.callout(mut v, "un_block", .Warn, b.title, b.detail, s.theme)
+        if app.is_symlink && s.show_app_details {
+            wrapped(mut v, "un_link_p", app.real_path, 11.5, pal.muted)
+        }
+        return
+    }
+    let only = app_only_reason(app)
+    if only != "" { ui.kit.callout(mut v, "un_only", .Info, "Solo la aplicación", only, s.theme) }
+    let data = sensitive_data_warning(app)
+    if data != "" { ui.kit.callout(mut v, "un_sens", .Warn, "Cuidado con tus datos", data, s.theme) }
+    if app.has_shared_id {
+        ui.kit.callout(mut v, "un_sid", .Info, "Identificador compartido", "Otra app usa el mismo identificador por dentro, así que sus datos no se proponen.", s.theme)
+    }
+    // Lo que impide «Eliminar todo» se explica junto a los modos.
+    if !app.data_incomplete && (!app.inspection_notes.is_empty() || app.code_incomplete) {
+        ui.kit.callout(mut v, "un_inc", .Warn, "No pudimos revisar todas las apps", "Las carpetas que podrían compartir varias apps quedan sin marcar.", s.theme)
+        if s.show_app_details {
+            for i in 0..app.inspection_notes.len() {
+                wrapped(mut v, "un_note_$i", app.inspection_notes[i], 11.0, pal.muted)
+            }
+        }
+    }
+    if !app.shared_groups_skipped.is_empty() {
+        ui.kit.callout(mut v, "un_grp_info", .Info, "Datos compartidos protegidos", "Hay ${app.shared_groups_skipped.len()} carpeta(s) que también usan otras apps. No se tocan.", s.theme)
+    }
+}
+
+priv fn draw_mode_option(
+    s: AppState,
+    key: str,
+    mode: UninstallMode,
+    active: bool,
+    enabled: bool,
+    title: str,
+    detail: str,
+    pal: ui.Theme,
+    mut v: ui.View<Msg>,
+) {
+    let bg: Option<ui.Color> = if active { .Some(ui.Color.with_alpha(pal.accent, 0.14)) } else { .None }
+    let st = v.style(ui.Style {
+        bg
+        hover_bg: if enabled { .Some(ui.Color.with_alpha(pal.text, 0.06)) } else { bg }
+        radius: 8.0
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true }
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start, style: st }) { mut v =>
+        if enabled {
+            v.on_click(.SetUninstallMode(mode))
+            v.describe_radio(active)
+        } else {
+            v.describe(ui.DISABLED, "")
+        }
+        v.describe_label("$title. $detail")
+        let ink = if enabled { pal.text } else { pal.muted }
+        v.text("${key}_r", if active { "◉" } else { "○" }, text_style(mut v, 15.0, ui.FACE_BOLD, if active { pal.accent } else { pal.muted }))
+        v.col("${key}_c", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("${key}_t", title, text_style(mut v, 13.5, ui.FACE_SEMIBOLD, ink))
+            wrapped(mut v, "${key}_d", detail, 11.5, pal.muted)
+        }
+    }
+}
+
+priv fn draw_mode_picker(s: AppState, app: InstalledApp, mode: UninstallMode, pal: ui.Theme, mut v: ui.View<Msg>) {
+    v.col("un_modes", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        draw_mode_option(s, "un_m_all", .DeleteAll, mode == .DeleteAll, app.allows_delete_all(), "Eliminar todo", "La app, su arranque automático, cachés, ajustes y datos.", pal, mut v)
+        draw_mode_option(s, "un_m_keep", .KeepData, mode == .KeepData, true, "Conservar mis ajustes y datos", "Solo la app, su arranque automático y las cachés.", pal, mut v)
+    }
+    if app.data_incomplete {
+        let why = if s.has_fda {
+            "Hay carpetas de tu Biblioteca que no se pudieron leer, así que podría quedar algo sin ver."
+        } else {
+            "Sin «Acceso total al disco» no podemos ver todos los datos de la app."
+        }
+        ui.kit.callout(mut v, "un_nofda", .Warn, "«Eliminar todo» no está disponible", why, s.theme)
+        v.row("un_fda_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            button(mut v, "un_fda_open", "Dar acceso completo", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .OpenFdaSettings)
+            button(mut v, "un_fda_chk", "Comprobar permiso", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .RequestRefresh)
+        }
+    }
+}
+
+priv fn draw_app_items(s: AppState, app: InstalledApp, mode: UninstallMode, pal: ui.Theme, mut v: ui.View<Msg>) {
+    ui.kit.accordion(mut v, "grp_0", "Aplicación · siempre incluida", !s.collapsed_app_groups.contains(0), s.theme, .ToggleAppGroup(0)) { mut v =>
+        v.row("grp_0_r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("grp_0_m", "✓", text_style(mut v, 13.0, ui.FACE_BOLD, pal.accent))
+            v.text("grp_0_n", ui.tokens.fit(app.name, 34, .Middle), text_style(mut v, 12.5, ui.FACE_REGULAR, pal.text))
+            v.rect("grp_0_sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
+            v.text("grp_0_s", upto_label(s, app.app_bytes ?? 0, app.app_bytes is .None), text_style(mut v, 12.0, ui.FACE_SEMIBOLD, pal.text))
+        }
+        if s.show_app_details { wrapped(mut v, "grp_0_p", app.path, 11.0, pal.muted) }
+    }
+
+    let split = split_leftovers(app, mode, s.home)
+    let app_only = app_only_reason(app) != ""
+    if !app_only {
+        let group: u64 = 1
+        for role in [AppItemRole.LaunchAgent, AppItemRole.Cache, AppItemRole.SettingsAndData] {
+            draw_item_group(s, app, mode, group, role, split, pal, mut v)
+            group += 1
+        }
+    }
+    draw_admin_group(s, app, pal, mut v)
+}
+
+/// ¿El modo conserva este elemento pase lo que pase con su casilla?
+priv fn kept_by_mode(s: AppState, mode: UninstallMode, r: AppRelatedFile) -> bool {
+    mode == .KeepData && (r.role == .SettingsAndData || (r.role == .Cache && !is_regenerable_for_keep(r.path, s.home)))
+}
+
+priv fn r_is_data(r: AppRelatedFile) -> bool { r.role == .SettingsAndData }
+
+priv fn draw_item_group(
+    s: AppState,
+    app: InstalledApp,
+    mode: UninstallMode,
+    group: u64,
+    role: AppItemRole,
+    split: LeftoverSplit,
+    pal: ui.Theme,
+    mut v: ui.View<Msg>,
+) {
+    let items: Vec<AppRelatedFile> = []
+    for r in app.related {
+        if r.role == role && !r.needs_admin { items.push(r.clone()) }
+    }
+    if items.is_empty() { return }
+    let queued: u64 = 0
+    for q in split.queued { if q.role == role { queued += 1 } }
+    let conserved = mode == .KeepData && role == .SettingsAndData
+    let title = if conserved { "${role.label()} · se conservan (${items.len()})" }
+        else { "${role.label()} · $queued de ${items.len()} marcados" }
+    let key = "grp_$group"
+    ui.kit.accordion(mut v, key, title, !s.collapsed_app_groups.contains(group), s.theme, .ToggleAppGroup(group)) { mut v =>
+        let paths: Vec<str> = []
+        for it in items { paths.push(it.path.clone()) }
+        let titles = item_titles(paths)
+        for i in 0..items.len() {
+            let it = items[i]
+            let rkey = "${key}_$i"
+            let ik = app_key(it.path)
+            let locked = kept_by_mode(s, mode, it)
+            v.col(rkey, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.row("${rkey}_t", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let label = titles[i].clone()
+                    v.col("${rkey}_l", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        if locked {
+                            v.text("${rkey}_k", "Se conserva: $label", text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted))
+                        } else {
+                            checkbox(mut v, "${rkey}_cb", label, "$label de ${app.name}, ${upto_label(s, it.bytes ?? 0, it.bytes is .None)}", it.selected, .ToggleAppItem(ik), s.theme)
+                        }
+                    }
+                    v.text("${rkey}_sz", upto_label(s, it.bytes ?? 0, it.bytes is .None), text_style(mut v, 12.0, ui.FACE_SEMIBOLD, if locked { pal.muted } else { pal.text }))
+                }
+                let why = if locked {
+                    if r_is_data(it) { "Son tus ajustes y datos." } else { "Puede guardar tus sesiones o datos de webs." }
+                } else if s.show_app_details { it.reason.clone() } else { plain_reason(it.reason) }
+                wrapped(mut v, "${rkey}_r", why, 11.0, pal.muted)
+                if s.show_app_details {
+                    wrapped(mut v, "${rkey}_name", "Nombre: ${last_component(it.path)}", 11.0, pal.muted)
+                    wrapped(mut v, "${rkey}_full", it.path, 11.0, pal.muted)
+                    if it.launch_program != "" { wrapped(mut v, "${rkey}_pg", "Ejecuta: ${it.launch_program}", 11.0, pal.muted) }
+                    v.row("${rkey}_fr", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        button(mut v, "${rkey}_fnd", "Mostrar en Finder", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .RevealItem(ik))
+                    }
+                }
+            }
+            v.rect("${rkey}_g", ui.Box { w: .Fill, h: .Fixed(7.0) })
+        }
+    }
+}
+
+priv fn draw_admin_group(s: AppState, app: InstalledApp, pal: ui.Theme, mut v: ui.View<Msg>) {
+    let items: Vec<AppRelatedFile> = []
+    for r in app.related {
+        if r.needs_admin { items.push(r.clone()) }
+    }
+    if items.is_empty() { return }
+    ui.kit.accordion(mut v, "grp_admin", "Requiere administrador · no se tocará (${items.len()})", !s.collapsed_app_groups.contains(4), s.theme, .ToggleAppGroup(4)) { mut v =>
+        let paths: Vec<str> = []
+        for it in items { paths.push(it.path.clone()) }
+        let titles = item_titles(paths)
+        for i in 0..items.len() {
+            let it = items[i]
+            let rkey = "grp_admin_$i"
+            v.row(rkey, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.col("${rkey}_c", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("${rkey}_n", titles[i], text_style(mut v, 12.5, ui.FACE_REGULAR, pal.text))
+                    if s.show_app_details { wrapped(mut v, "${rkey}_p", it.path, 11.0, pal.muted) }
+                }
+                button(mut v, "${rkey}_f", "Mostrar en Finder", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .RevealItem(app_key(it.path)))
+                v.describe_label("Mostrar en Finder: ${titles[i]}")
+            }
+        }
+    }
+}
+
+priv fn draw_action_bar(s: AppState, app: InstalledApp, mode: UninstallMode, pal: ui.Theme, mut v: ui.View<Msg>) {
+    let id = app_key(app.path)
+    ui.kit.divider_oriented(mut v, "un_bar_div", .Horizontal, s.theme)
+    if uninstall_block(app) is .Some(_) {
+        v.row("un_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }) { mut v =>
+            button(mut v, "un_dh_fnd", "Mostrar en Finder", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, s.theme, .RevealApp(id))
+            if app.official_uninstaller_path != "" {
+                button(mut v, "un_off_btn", "Mostrar desinstalador oficial", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, s.theme, .RevealUninstaller(id))
+            }
+        }
+        return
+    }
+    let bytes = app.app_bytes ?? 0
+    let unmeasured = app.app_bytes is .None
+    for r in split_leftovers(app, mode, s.home).queued {
+        bytes += r.bytes ?? 0
+        if r.bytes is .None { unmeasured = true }
+    }
+    v.col("un_bar_sum", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+        v.text("un_dh_sz", "Irá a la Papelera: ${upto_label(s, bytes, unmeasured)}", text_style(mut v, 13.0, ui.FACE_SEMIBOLD, pal.text))
+        if app.is_running { wrapped(mut v, "un_bar_run", "Ciérrala para poder desinstalarla.", 11.5, pal.muted) }
+    }
+    v.row("un_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }) { mut v =>
+        let busy = s.is_moving_trash() || s.closing_app != ""
+        button(mut v, "un_dh_fnd", "Ver en Finder", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, s.theme, .RevealApp(id))
+        if app.is_running {
+            let label = if s.closing_app == app.path { "Cerrando…" } else { "Cerrar app" }
+            button(mut v, "un_close", label, ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: busy }, s.theme, .CloseSelectedApp(id))
+        }
+        let label = if s.trash_ui is .Preparing { "Comprobando…" } else { "Desinstalar…" }
+        button(mut v, "un_go", label, ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: busy || app.is_running }, s.theme, .OpenUninstall(id))
+    }
+}
+
+/// Lista corta de «qué es: motivo»; las rutas completas, con «Ver detalles».
+priv fn draw_reason_list(mut v: ui.View<Msg>, key: str, rows: Vec<(str, str)>, full: bool, pal: ui.Theme) {
+    let paths: Vec<str> = []
+    for r in rows { paths.push(r.0.clone()) }
+    let titles = item_titles(paths)
+    let show = if full { rows.len() } else { std.num.min(rows.len(), 4) }
+    for i in 0..show {
+        let (path, reason) = (rows[i].0.clone(), rows[i].1.clone())
+        wrapped(mut v, "${key}_$i", "• ${titles[i]} — ${if full { reason.clone() } else { plain_reason(reason) }}", 12.0, pal.muted)
+        if full { wrapped(mut v, "${key}_p$i", path, 11.0, pal.muted) }
+    }
+    if rows.len() > show {
+        v.text("${key}_more", "… y ${rows.len() - show} más (pulsa «Ver detalles»).", text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
+    }
+}
+
+priv fn draw_uninstall_result(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    v.scroll("un_res_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        if s.trash_ui is .Freed { bytes } {
+            ui.kit.card_toned(mut v, "un_freed", .Elevated, s.theme) { mut v =>
+                v.col("un_freed_c", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.text("un_freed_h", "Espacio liberado: hasta ${size_text(bytes)}", text_style(mut v, 16.0, ui.FACE_BOLD, pal.text))
+                    wrapped(mut v, "un_freed_d", "Lo que moviste ya no está en la Papelera.", 12.5, pal.muted)
+                    button(mut v, "un_freed_ok", "Cerrar", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .DismissTrashBanner)
+                }
+            }
+            return
+        }
+        let .InTrash(report) = s.trash_ui else { return }
+        let app_moved = for m in report.moved {
+            if m.source_path == report.app_path { break true }
+        } else { false }
+        ui.kit.card_toned(mut v, "un_res", .Elevated, s.theme) { mut v =>
+            v.col("un_res_c", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                let title = if !app_moved { "No se desinstaló «${report.app_name}»" }
+                    else if report.failed_count > 0 { "«${report.app_name}» se quitó, pero quedan cosas" }
+                    else { "«${report.app_name}» está en la Papelera" }
+                wrapped(mut v, "un_res_h", title, 16.0, pal.text)
+                if app_moved {
+                    v.text("un_res_step", "Falta un paso: vacía la Papelera", text_style(mut v, 14.0, ui.FACE_SEMIBOLD, pal.accent))
+                    wrapped(mut v, "un_res_d", "Hasta que la vacíes, los archivos siguen ocupando espacio.", 12.5, pal.muted)
+                } else {
+                    wrapped(mut v, "un_res_d", "No se ha tocado ninguno de sus datos.", 12.5, pal.muted)
+                }
+                if report.moved_count > 0 { v.text("un_res_n", "Movidos: ${report.moved_count} (hasta ${size_text(report.moved_bytes)}) · Con problemas: ${report.failed_count} · Conservados: ${report.kept.len()}", text_style(mut v, 12.5, ui.FACE_SEMIBOLD, pal.text)) }
+                v.col("un_res_b", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Start }) { mut v =>
+                    if report.moved_count > 0 {
+                        v.row("un_res_b1", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                            button(mut v, "un_res_open", "Abrir Papelera", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, s.theme, .OpenTrash)
+                            button(mut v, "un_res_chk", "Ya la vacié", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .CheckTrashEmptied)
+                        }
+                    }
+                    v.row("un_res_b2", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        if !app_moved {
+                            button(mut v, "un_res_fnd", "Mostrar la app en Finder", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .RevealApp(app_key(report.app_path)))
+                        }
+                        button(mut v, "un_res_det", if s.show_app_details { "Ocultar detalles" } else { "Ver detalles" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .ToggleAppDetails)
+                        button(mut v, "un_res_ok", "Cerrar", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .DismissTrashBanner)
+                    }
+                }
+            }
+        }
+        if !report.failures.is_empty() {
+            ui.kit.card_titled(mut v, "un_res_fail", "No se pudieron mover", "", .Default, s.theme) { mut v =>
+                let rows: Vec<(str, str)> = []
+                for f in report.failures { rows.push((f.path.clone(), f.reason.clone())) }
+                draw_reason_list(mut v, "un_res_f", rows, s.show_app_details, pal)
+            }
+        }
+        if !report.kept.is_empty() {
+            ui.kit.card_titled(mut v, "un_res_kept", "Se conservan en tu Mac", "", .Default, s.theme) { mut v =>
+                let rows: Vec<(str, str)> = []
+                for k in report.kept { rows.push((k.path.clone(), k.reason.clone())) }
+                draw_reason_list(mut v, "un_res_k", rows, s.show_app_details, pal)
+            }
+        }
+        for i in 0..report.warnings.len() {
+            wrapped(mut v, "un_res_w_$i", report.warnings[i], 12.0, pal.muted)
+        }
+        if !report.log_warnings.is_empty() {
+            wrapped(mut v, "un_res_log", "No se pudo guardar el registro local de ${report.log_warnings.len()} elemento(s).", 12.0, pal.muted)
+        }
+    }
+}
+
+/// Confirmación y progreso, montados en el stack raíz para cubrir toda la ventana.
+pub fn draw_uninstall_dialog(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    let moving = s.moving_app != "" && s.trash_ui is .Moving
+    ui.kit.dialog(mut v, "un_moving_dlg", moving, "Desinstalando «${s.moving_app}»…", s.theme, .Ignore) { mut v =>
+        v.col("un_mv", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            wrapped(mut v, "un_mv_t", "Moviendo a la Papelera. Si macOS te pide tu contraseña o permiso para usar Finder, respóndele.", 13.0, pal.text)
+        }
+    }
+
+    let .ConfirmingUninstall { plan, .. } = s.trash_ui else { return }
+    ui.kit.dialog(mut v, "un_confirm_dlg", true, "Confirmar desinstalación", s.theme, .CloseUninstallConfirm) { mut v =>
+        v.col("uc_body", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.text_box("uc_q", "¿Seguro que quieres eliminar «${plan.ident.name}»?", .Fill, .Hug, text_style(mut v, 14.0, ui.FACE_SEMIBOLD, pal.text))
+            let keep = plan.mode == .KeepData
+            let only = app_only_reason(plan.ident)
+            let (data_count, _) = plan.group_total(AppItemRole.SettingsAndData.label())
+            if only != "" {
+                wrapped(mut v, "uc_only", only, 13.0, pal.text)
+            } else if data_count > 0 {
+                wrapped(mut v, "uc_warn", "Se moverá la aplicación junto con sus datos y ajustes a la Papelera (puede incluir sesiones, chats locales o partidas guardadas).", 13.0, pal.text)
+            } else if keep {
+                wrapped(mut v, "uc_keepline", "Tus ajustes y datos se quedan en tu Mac.", 13.0, pal.text)
+            }
+            if plan.data_warning != "" && (data_count > 0 || !keep) {
+                ui.kit.callout(mut v, "uc_sens", .Warn, "Cuidado con tus datos", plan.data_warning, s.theme)
+            }
+            v.col("uc_sum", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                v.text("uc_app", "• Aplicación: ${upto_label(s, plan.app.bytes, plan.app_unmeasured)}", text_style(mut v, 13.0, ui.FACE_REGULAR, pal.text))
+                let n: u64 = 0
+                for role in [AppItemRole.LaunchAgent, AppItemRole.Cache, AppItemRole.SettingsAndData] {
+                    let (count, bytes) = plan.group_total(role.label())
+                    if count > 0 {
+                        v.text("uc_g_$n", "• ${role.label()}: $count (hasta ${size_text(bytes)})", text_style(mut v, 13.0, ui.FACE_REGULAR, pal.text))
+                    }
+                    n += 1
+                }
+                v.text("uc_total", "Total: hasta ${size_text(plan.total_bytes())}${if plan.unmeasured > 0 || plan.app_unmeasured { " (hay elementos sin medir)" } else { "" }}", text_style(mut v, 14.0, ui.FACE_SEMIBOLD, pal.text))
+            }
+            if !plan.kept.is_empty() && !s.show_confirm_details {
+                v.col("uc_kept", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("uc_kept_h", "Se conserva en tu Mac (${plan.kept.len()}):", text_style(mut v, 13.0, ui.FACE_SEMIBOLD, pal.text))
+                    let show = std.num.min(plan.kept.len(), 3)
+                    let kept_paths: Vec<str> = []
+                    for k in plan.kept { kept_paths.push(k.path.clone()) }
+                    let kept_titles = item_titles(kept_paths)
+                    for i in 0..show {
+                        v.text("uc_k_$i", "• ${kept_titles[i]} — ${plain_reason(plan.kept[i].reason)}", text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
+                    }
+                    if plan.kept.len() > show {
+                        v.text("uc_k_more", "… y ${plan.kept.len() - show} más.", text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
+                    }
+                }
+            }
+            if plan.app.use_finder {
+                wrapped(mut v, "uc_finder", "macOS te pedirá tu contraseña y, la primera vez, permiso para usar Finder.", 12.0, pal.muted)
+            }
+            let paths = 1 + plan.leftovers.len() + plan.kept.len()
+            button(mut v, "uc_det", if s.show_confirm_details { "Ocultar rutas" } else { "Ver rutas ($paths)" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .ToggleConfirmDetails)
+            if s.show_confirm_details {
+                v.scroll("uc_paths", ui.Box { w: .Fill, h: .Fixed(110.0) }) { mut v =>
+                    v.col("uc_paths_c", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        wrapped(mut v, "uc_p_app", "Se mueve: ${plan.app.path}", 11.0, pal.muted)
+                        for i in 0..plan.leftovers.len() {
+                            wrapped(mut v, "uc_p_$i", "Se mueve: ${plan.leftovers[i].path}", 11.0, pal.muted)
+                        }
+                        for i in 0..plan.kept.len() {
+                            wrapped(mut v, "uc_pk_$i", "Se conserva: ${plan.kept[i].path}", 11.0, pal.muted)
+                        }
+                    }
+                }
+            }
+            v.row("uc_btns", ui.Box { w: .Fill, h: .Hug, gap: 10.0, justify: .End }) { mut v =>
+                button(mut v, "uc_cancel", "Cancelar", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, s.theme, .CloseUninstallConfirm)
+                button(mut v, "uc_go", "Mover a la Papelera", ui.kit.ButtonStyle { kind: .Danger, size: .Md }, s.theme, .ConfirmUninstall)
+            }
+        }
+    }
+}
+

@@ -1,0 +1,457 @@
+/// Pruebas unitarias de Fase 3: emparejamiento por bundle ID más largo, exclusión de Apple,
+/// protección de Group Containers compartidos, parseo de bundles y nombres genéricos.
+namespace macsweep
+
+test "best_matching_bundle_id aplica delimitador de punto y gana el ID instalado mas largo" {
+    let ids: Vec<str> = [
+        "com.google.antigravity"
+        "com.google.antigravity-ide"
+        "com.google.chrome"
+        "com.google.chrome.canary"
+    ]
+    // Sin delimitador: `com.google.antigravity` NO captura `com.google.antigravity-ide`
+    assert best_matching_bundle_id("com.google.antigravity-ide", ids) == .Some("com.google.antigravity-ide")
+    assert best_matching_bundle_id("com.google.antigravity-ide.plist", ids) == .Some("com.google.antigravity-ide")
+    assert best_matching_bundle_id("com.google.antigravity.plist", ids) == .Some("com.google.antigravity")
+    // Con delimitador: Chrome Canary gana sobre Chrome
+    assert best_matching_bundle_id("com.google.chrome.canary.plist", ids) == .Some("com.google.chrome.canary")
+    assert best_matching_bundle_id("com.google.chrome.plist", ids) == .Some("com.google.chrome")
+    // Apple siempre excluido
+    assert best_matching_bundle_id("com.apple.safari.plist", ids) is .None
+    assert best_matching_bundle_id("group.com.apple.notes", ids) is .None
+}
+
+test "parse_bundle_raw excluye Apple sellada y MacSweep y detecta desinstalador oficial" {
+    let apple_raw = "id=com.apple.Safari\nname=Safari\nversion=18.0\nroot=1\nrestricted=1\nimmutable=0\nsymlink=1\nsysext=0\n"
+    assert parse_bundle_raw("/Applications/Safari.app", apple_raw).is_hidden()
+
+    // Xcode (Apple, no sellada) se lista, pero nunca admite restos (A7).
+    let xcode_raw = "id=com.apple.dt.Xcode\nname=Xcode\nroot=1\nrestricted=0\nsymlink=0\n"
+    let xcode = parse_bundle_raw("/Applications/Xcode.app", xcode_raw)
+    assert !xcode.is_hidden()
+    assert xcode.is_apple
+    assert !xcode.can_have_related()
+
+    let self_raw = "id=com.macsweep.app\nname=MacSweep\nversion=0.1.0\nroot=0\nimmutable=0\nsymlink=0\nsysext=0\n"
+    assert parse_bundle_raw("/Applications/MacSweep.app", self_raw).is_hidden()
+
+    let forti_raw = "id=com.fortinet.FortiClient\nname=FortiClient\nversion=7.2\nroot=1\nimmutable=1\nsymlink=0\nsysext=1\n"
+    let forti = parse_bundle_raw("/Applications/FortiClient.app", forti_raw)
+    assert !forti.is_hidden()
+    assert forti.needs_official_uninstaller
+    assert forti.is_root_owned
+    assert forti.is_immutable
+    assert forti.has_system_extension
+}
+
+test "is_generic_app_name rechaza nombres cortos o genericos para NameOnly" {
+    assert is_generic_app_name("App")
+    assert is_generic_app_name("Notes")
+    assert is_generic_app_name("Helper")
+    assert is_generic_app_name("Utilities")
+    assert !is_generic_app_name("Spotify")
+    assert !is_generic_app_name("Obsidian")
+}
+
+// ---------------------------------------------------------------------------
+// Descubrimiento real sobre árboles temporales. Las apps son paquetes mínimos firmados
+// ad hoc (sin certificados ni llavero) para que la firma y los permisos se lean de verdad.
+// ---------------------------------------------------------------------------
+
+fn run_tool(program: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+fn plist_xml(body: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n$body</dict></plist>\n"
+}
+
+/// Crea `<bundle>/Contents` con Info.plist y un ejecutable firmado ad hoc, con los grupos dados.
+fn make_bundle(bundle: str, id: str, groups: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all("$bundle/Contents/MacOS")?
+    std.sys.write_text("$bundle/Contents/Info.plist", plist_xml("<key>CFBundleIdentifier</key><string>$id</string>\n<key>CFBundleExecutable</key><string>bin</string>\n"))?
+    run_tool("/bin/cp", ["/usr/bin/true", "$bundle/Contents/MacOS/bin"])?
+    let sign: Vec<str> = ["--force", "--sign", "-"]
+    if !groups.is_empty() {
+        let items = ""
+        for g in groups { items.push("<string>$g</string>") }
+        let ent = "$bundle.entitlements.plist"
+        std.sys.write_text(ent, plist_xml("<key>com.apple.security.application-groups</key><array>$items</array>\n"))?
+        sign.push("--entitlements")
+        sign.push(ent)
+    }
+    sign.push(bundle.clone())
+    run_tool("/usr/bin/codesign", sign)?
+}
+
+fn make_dirs(paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for p in paths { std.sys.Fs.make_dir_all(p)? }
+}
+
+fn write_agent(path: str, label: str, args: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items = ""
+    for a in args { items.push("<string>$a</string>") }
+    std.sys.write_text(path, plist_xml("<key>Label</key><string>$label</string>\n<key>ProgramArguments</key><array>$items</array>\n"))?
+}
+
+fn roots_in(t: str) -> DiscoveryRoots {
+    DiscoveryRoots { home: "$t/home", app_dirs: ["$t/Applications", "$t/home/Applications"], system_library: "$t/Library" }
+}
+
+fn discover(t: str, running: RunningAppsInfo) -> Vec<InstalledApp> needs { std.sys.Fs, std.os.Libc, MacOs } {
+    discover_apps_in(roots_in(t), running, .None)
+}
+
+fn app_named(apps: Vec<InstalledApp>, name: str) -> InstalledApp {
+    for a in apps { if a.name == name { return a.clone() } }
+    assert false
+    InstalledApp { name: "", bundle_id: "", version: "", path: "" }
+}
+
+priv fn related_named(app: InstalledApp, suffix: str) -> Option<AppRelatedFile> {
+    for r in app.related { if r.path.ends_with(suffix) { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn owners_of(apps: Vec<InstalledApp>, suffix: str) -> u64 {
+    let n: u64 = 0
+    for a in apps { if related_named(a, suffix) is .Some(_) { n += 1 } }
+    n
+}
+
+priv fn is_selected(app: InstalledApp, suffix: str) -> bool {
+    if related_named(app, suffix) is .Some(r) { return r.selected }
+    false
+}
+
+priv fn is_unchecked(app: InstalledApp, suffix: str) -> bool {
+    if related_named(app, suffix) is .Some(r) { return !r.selected && r.reason != "" }
+    false
+}
+
+test "identificador interno igual al principal de otra app, o compartido, no tiene dueño (C1)" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-c1")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        make_bundle("$t/Applications/AAA.app", "zz.example.aaa", [])?
+        make_bundle("$t/Applications/AAA.app/Contents/Library/LoginItems/L.app", "zz.example.bbb", [])?
+        make_bundle("$t/Applications/AAA.app/Contents/PlugIns/S.appex", "zz.example.shared", [])?
+        make_bundle("$t/Applications/BBB.app", "zz.example.bbb", [])?
+        make_bundle("$t/Applications/CCC.app", "zz.example.ccc", [])?
+        make_bundle("$t/Applications/CCC.app/Contents/PlugIns/S.appex", "zz.example.shared", [])?
+        let lib = "$t/home/Library"
+        make_dirs(["$lib/Application Support/zz.example.bbb", "$lib/Containers/zz.example.shared", "$lib/Caches/zz.example.aaa"])?
+        let apps = discover(t, RunningAppsInfo {})
+        assert apps.len() == 3
+        assert owners_of(apps, "/Application Support/zz.example.bbb") == 0
+        assert owners_of(apps, "/Containers/zz.example.shared") == 0
+        assert app_named(apps, "BBB").has_shared_id
+        assert is_selected(app_named(apps, "AAA"), "/Caches/zz.example.aaa")
+    }
+}
+
+test "grupo declarado solo en un appex o en un helper suelto cuenta como compartido (C2)" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-c2")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        make_bundle("$t/Applications/CCC.app", "zz.example.ccc", ["TEAM.zz.shared", "TEAM.zz.helper", "TEAM.zz.only"])?
+        make_bundle("$t/Applications/DDD.app", "zz.other.ddd", [])?
+        make_bundle("$t/Applications/DDD.app/Contents/PlugIns/S.appex", "zz.other.ddd.share", ["TEAM.zz.shared"])?
+        // Ejecutable suelto muy anidado, sin paquete propio.
+        make_dirs(["$t/Applications/DDD.app/Contents/Resources/deep/tools"])?
+        make_bundle("$t/loose.app", "zz.other.loose", ["TEAM.zz.helper"])?
+        run_tool("/bin/cp", ["$t/loose.app/Contents/MacOS/bin", "$t/Applications/DDD.app/Contents/Resources/deep/tools/helper"])?
+        let groups = "$t/home/Library/Group Containers"
+        make_dirs(["$groups/TEAM.zz.shared", "$groups/TEAM.zz.helper", "$groups/TEAM.zz.only", "$t/home/Library/Application Scripts/TEAM.zz.only"])?
+        let apps = discover(t, RunningAppsInfo {})
+        let ccc = app_named(apps, "CCC")
+        assert owners_of(apps, "/TEAM.zz.shared") == 0
+        assert owners_of(apps, "/TEAM.zz.helper") == 0
+        assert ccc.shared_groups_skipped.len() == 2
+        assert is_selected(ccc, "/Group Containers/TEAM.zz.only")
+        assert is_selected(ccc, "/Application Scripts/TEAM.zz.only")
+        assert ccc.inspection_notes.is_empty()
+    }
+}
+
+test "una inspección fallida o una app de Apple dejan los grupos sin marcar o compartidos (C2)" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-c2b")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        make_bundle("$t/Applications/CCC.app", "zz.example.ccc", ["TEAM.zz.only", "TEAM.zz.apple"])?
+        // Una app de Apple no admite restos, pero sus grupos cuentan.
+        make_bundle("$t/Applications/Numbers.app", "com.apple.iWork.Numbers", ["TEAM.zz.apple"])?
+        make_dirs(["$t/home/Library/Group Containers/TEAM.zz.only", "$t/home/Library/Group Containers/TEAM.zz.apple"])?
+        let before = discover(t, RunningAppsInfo {})
+        assert is_selected(app_named(before, "CCC"), "/TEAM.zz.only")
+        assert owners_of(before, "/TEAM.zz.apple") == 0
+
+        make_dirs(["$t/Applications/Rota.app/Contents"])?
+        let after = discover(t, RunningAppsInfo {})
+        let ccc = app_named(after, "CCC")
+        assert is_unchecked(ccc, "/TEAM.zz.only")
+        assert !ccc.inspection_notes.is_empty()
+        // Solo se dejan sin marcar los grupos; el resto sigue pudiendo eliminarse.
+        assert ccc.allows_delete_all()
+    }
+}
+
+test "la marca de firma incompleta se conserva al leer el resultado nativo (C2, M2)" {
+    let app = parse_bundle_raw("/x/A.app", "id=zz.example.a\nname=A\nincomplete=1\n")
+    assert app.code_incomplete
+    assert app.allows_delete_all()
+}
+
+priv fn listed_app(name: str, path: str, bytes: u64) -> InstalledApp {
+    InstalledApp { name: name.clone(), bundle_id: "zz.example.$name", version: "", path: path.clone(), app_bytes: .Some(bytes) }
+}
+
+test "la selección sigue a la misma app al recargar y reordenar (C3)" {
+    let st = AppState.new("/Users/ana", .Light, false, VolumeStats { valid: 1 }, 0)
+    st.apply_done(.InstalledAppsLoaded([listed_app("A", "/Applications/A.app", 200), listed_app("B", "/Applications/B.app", 100)]))
+    assert st.selected_app_path == "/Applications/A.app"
+    st.handle_msg(.SelectApp(app_key("/Applications/B.app")))
+    st.apply_done(.InstalledAppsLoaded([listed_app("B", "/Applications/B.app", 900), listed_app("A", "/Applications/A.app", 200)]))
+    assert st.selected_app_path == "/Applications/B.app"
+    assert st.selected_app() == .Some(0)
+    st.handle_msg(.SearchApps("a"))
+    assert st.visible_apps().len() == 1
+    assert st.selected_app_path == "/Applications/B.app"
+    st.handle_msg(.SearchApps(""))
+    st.handle_msg(.SetAppSort(1))
+    assert st.installed_apps[st.visible_apps()[0]].name == "A"
+    st.apply_done(.InstalledAppsLoaded([listed_app("C", "/Applications/C.app", 1)]))
+    assert st.selected_app_path == "/Applications/C.app"
+}
+
+priv fn add_node(mut d: Disk, parent: u32, name: str, bytes: u64) -> u32 {
+    let id = d.nodes.len().to_u32()
+    let name_at = d.names.len().to_u32()
+    d.names.push_str(name)
+    d.nodes.push(Node { parent, next: d.nodes[parent.to_u64()].first, name_at, name_len: name.len().to_u16(), dir: true, seen: true })
+    d.nodes[parent.to_u64()].first = id
+    d.nodes[id.to_u64()].bytes = bytes
+    id
+}
+
+test "los tamaños aparecen cuando el escaneo termina después de cargar las apps (A1)" {
+    let st = AppState.new("/Users/ana", .Light, true, VolumeStats { valid: 1 }, 0)
+    let app = InstalledApp { name: "A", bundle_id: "zz.example.a", version: "", path: "/Applications/A.app" }
+    st.apply_done(.InstalledAppsLoaded([app, listed_app("B", "/Applications/B.app", 10)]))
+    let first = st.installed_apps[0]
+    assert first.name == "B"
+    assert st.installed_apps[1].has_unmeasured()
+    assert app_size_label(st, st.installed_apps[1].total_bytes(), true) == "Calculando…"
+
+    let apps_dir = add_node(mut st.disk, 0, "Applications", 0)
+    let _ = add_node(mut st.disk, apps_dir, "A.app", 5_000_000)
+    st.apply_done(.ScanFinished { gen: st.scan_gen, cancelled: false, elapsed_ms: 1, snapshots: 0, volume: st.account.stats, has_fda: true, running_apps: std.Set.new() })
+    assert st.installed_apps[0].name == "A"
+    assert !st.installed_apps[0].has_unmeasured()
+    assert st.installed_apps[0].total_bytes() == 5_000_000
+}
+
+test "un enlace .app no recibe restos y no se confunde con algo que ya no existe (A4)" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-a4")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        make_bundle("$t/elsewhere/Leech.app", "zz.example.leech", [])?
+        make_dirs(["$t/home/Applications", "$t/home/Library/Caches/zz.example.leech", "$t/home/Library/Application Support/Leech"])?
+        run_tool("/bin/ln", ["-s", "$t/elsewhere/Leech.app", "$t/home/Applications/Leech.app"])?
+        let app = app_named(discover(t, RunningAppsInfo {}), "Leech")
+        assert app.is_symlink
+        assert app.related.is_empty()
+        assert !app.allows_delete_all()
+        assert probe_path(app.path) == .Symlink
+        assert inspect_for_plan(app.path) is .None
+        assert probe_path("$t/home/Applications/Nope.app") == .Missing
+    }
+}
+
+test "un LaunchAgent se atribuye según lo que ejecuta (A5)" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-a5")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        make_bundle("$t/Applications/EEE.app", "zz.example.eee", [])?
+        make_bundle("$t/Applications/FFF.app", "zz.example.fff", [])?
+        let agents = "$t/home/Library/LaunchAgents"
+        make_dirs([agents.clone(), "$t/Library/LaunchDaemons"])?
+        write_agent("$agents/zz.example.eee.cross.plist", "zz.example.eee", ["$t/Applications/FFF.app/Contents/MacOS/bin"])?
+        write_agent("$agents/zz.example.eee.outside.plist", "zz.example.eee.service", ["$t/home/.runtime/tool"])?
+        write_agent("$agents/zz.example.eee.open.plist", "zz.example.eee.open", ["/usr/bin/open", "-a", "$t/Applications/FFF.app"])?
+        write_agent("$agents/zz.example.eee.bid.plist", "whatever", ["/usr/bin/open", "-b", "zz.example.fff"])?
+        write_agent("$agents/zz.example.eee.plist", "zz.example.eee", ["$t/Applications/EEE.app/Contents/MacOS/bin"])?
+        write_agent("$t/Library/LaunchDaemons/zz.example.eee.plist", "zz.example.eee", ["$t/Applications/EEE.app/Contents/MacOS/bin"])?
+        let apps = discover(t, RunningAppsInfo {})
+        let eee = app_named(apps, "EEE")
+        let fff = app_named(apps, "FFF")
+        assert is_unchecked(fff, "/zz.example.eee.cross.plist")
+        assert related_named(eee, "/zz.example.eee.cross.plist") is .None
+        assert is_unchecked(eee, "/zz.example.eee.outside.plist")
+        assert is_unchecked(fff, "/zz.example.eee.open.plist")
+        assert related_named(eee, "/zz.example.eee.open.plist") is .None
+        assert related_named(fff, "/zz.example.eee.bid.plist") is .Some(_)
+        assert is_selected(eee, "/home/Library/LaunchAgents/zz.example.eee.plist")
+        assert is_unchecked(eee, "/LaunchDaemons/zz.example.eee.plist")
+    }
+}
+
+test "identificadores de 1 y 2 segmentos y un Canary residual no capturan productos ajenos (A6)" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-a6")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        make_bundle("$t/Applications/One.app", "zz", [])?
+        make_bundle("$t/Applications/Two.app", "md.example", [])?
+        make_bundle("$t/Applications/Chrome.app", "com.google.Chrome", [])?
+        let lib = "$t/home/Library"
+        make_dirs([
+            "$lib/Caches/zz.otroproducto", "$lib/Caches/zz"
+            "$lib/Caches/md.example", "$lib/Caches/md.example.otro"
+            "$lib/Caches/com.google.Chrome.canary", "$lib/Caches/com.google.Chrome.ShipIt"
+            "$lib/Preferences/ByHost"
+        ])?
+        std.sys.write_text("$lib/Preferences/com.google.Chrome.plist", "x")?
+        std.sys.write_text("$lib/Preferences/ByHost/com.google.Chrome.0A1B2C3D-4E5F-6789-ABCD-EF0123456789.plist", "x")?
+        std.sys.write_text("$lib/Preferences/ByHost/com.google.Chrome.ShipIt.0A1B2C3D-4E5F-6789-ABCD-EF0123456789.plist", "x")?
+        let apps = discover(t, RunningAppsInfo {})
+        let one = app_named(apps, "One")
+        let two = app_named(apps, "Two")
+        let chrome = app_named(apps, "Chrome")
+        assert related_named(one, "/Caches/zz.otroproducto") is .None
+        assert is_unchecked(one, "/Caches/zz")
+        assert is_selected(two, "/Caches/md.example")
+        assert is_unchecked(two, "/Caches/md.example.otro")
+        assert is_unchecked(chrome, "/Caches/com.google.Chrome.canary")
+        assert is_selected(chrome, "/Caches/com.google.Chrome.ShipIt")
+        assert is_selected(chrome, "/Preferences/com.google.Chrome.plist")
+        assert is_selected(chrome, "/ByHost/com.google.Chrome.0A1B2C3D-4E5F-6789-ABCD-EF0123456789.plist")
+        assert is_selected(chrome, "/ByHost/com.google.Chrome.ShipIt.0A1B2C3D-4E5F-6789-ABCD-EF0123456789.plist")
+    }
+}
+
+test "con dos copias instaladas no se propone ningún resto por ninguna vía (duplicados)" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-dup")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        make_bundle("$t/Applications/Chrome.app", "com.google.Chrome", ["TEAM.zz.dup"])?
+        make_bundle("$t/home/Applications/Chrome.app", "com.google.Chrome", ["TEAM.zz.dup"])?
+        let lib = "$t/home/Library"
+        make_dirs([
+            "$lib/Caches/com.google.Chrome", "$lib/Application Support/Google/Chrome", "$lib/Application Support/Chrome"
+            "$lib/Group Containers/TEAM.zz.dup", "$lib/LaunchAgents", "$t/Library/Preferences"
+        ])?
+        std.sys.write_text("$t/Library/Preferences/com.google.Chrome.plist", "x")?
+        write_agent("$lib/LaunchAgents/com.google.Chrome.plist", "com.google.Chrome", ["$t/Applications/Chrome.app/Contents/MacOS/bin"])?
+        let apps = discover(t, RunningAppsInfo {})
+        assert apps.len() == 2
+        for a in apps {
+            assert a.has_duplicate_id
+            assert a.related.is_empty()
+        }
+    }
+}
+
+test "una app está abierta aunque solo corra un helper dentro de su paquete (A2)" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-a2")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        make_bundle("$t/Applications/Forti.app", "zz.example.forti", [])?
+        make_bundle("$t/Applications/Other.app", "zz.example.other", [])?
+        let running = RunningAppsInfo { paths: ["$t/Applications/Forti.app/Contents/Resources/h/Agent.app/Contents/MacOS/a"] }
+        let apps = discover(t, running)
+        assert app_named(apps, "Forti").is_running
+        assert !app_named(apps, "Other").is_running
+        let truncated = discover(t, RunningAppsInfo { truncated: true })
+        assert app_named(truncated, "Other").running_unknown
+    }
+}
+
+test "componentes comunes no atribuyen archivos y el desinstalador oficial se enlaza (M1, A8)" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-m1")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        make_bundle("$t/Applications/Dock.app", "com.example.dock", [])?
+        make_bundle("$t/Applications/Dock.app/Contents/Frameworks/Sparkle.framework/Updater.app", "org.sparkle-project.Sparkle.Updater", [])?
+        make_bundle("$t/Applications/Dock.app/Contents/Resources/Dock Desktop.app", "com.electron.dockdesktop", [])?
+        make_bundle("$t/Applications/FortiClient.app", "com.fortinet.FortiClient", [])?
+        make_bundle("$t/Applications/FortiClientUninstaller.app", "com.fortinet.Uninstall", [])?
+        let lib = "$t/home/Library"
+        make_dirs(["$lib/Caches/org.sparkle-project.Sparkle.Updater", "$lib/Caches/com.electron.dockdesktop", "$lib/Application Support/Dock Desktop"])?
+        let apps = discover(t, RunningAppsInfo {})
+        let dock = app_named(apps, "Dock")
+        assert owners_of(apps, "/org.sparkle-project.Sparkle.Updater") == 0
+        assert is_unchecked(dock, "/Caches/com.electron.dockdesktop")
+        assert is_unchecked(dock, "/Application Support/Dock Desktop")
+        assert apps.len() == 2
+        assert app_named(apps, "FortiClient").official_uninstaller_path.ends_with("/FortiClientUninstaller.app")
+    }
+}
+
+test "una carpeta ilegible marca la inspección como incompleta (M3)" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-m3")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        make_bundle("$t/Applications/A.app", "zz.example.a", [])?
+        let caches = "$t/home/Library/Caches"
+        make_dirs([caches.clone()])?
+        run_tool("/bin/chmod", ["000", caches.clone()])?
+        let apps = discover(t, RunningAppsInfo {})
+        run_tool("/bin/chmod", ["700", caches])?
+        let a = app_named(apps, "A")
+        assert !a.inspection_notes.is_empty()
+        assert !a.allows_delete_all()
+
+        let partial = discover_apps_in(DiscoveryRoots { home: "$t/home", app_dirs: ["$t/Applications"], system_library: "$t/Library", has_fda: false }, RunningAppsInfo {}, .None)
+        assert !app_named(partial, "A").allows_delete_all()
+    }
+}
+
+test "lo que no se sabe dónde quedó nunca cuenta como liberado (A3)" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-a3")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        std.sys.write_text("$t/still", "x")?
+        let tally = tally_trash([
+            MovedRecord { source_path: "/a", trash_path: "", bytes: 100 }
+            MovedRecord { source_path: "/b", trash_path: "$t/gone", bytes: 7 }
+            MovedRecord { source_path: "/c", trash_path: "$t/still", bytes: 3 }
+        ])
+        assert tally.freed_bytes == 7
+        assert tally.unknown == 1
+        assert tally.remaining == 1
+    }
+    let st = AppState.new("/Users/ana", .Light, false, VolumeStats { valid: 1 }, 0)
+    st.apply_done(.TrashEmptiedCheck { remaining: 0, unknown: 2, freed_bytes: 0, volume: st.account.stats })
+    assert !(st.trash_ui is .Freed { .. })
+    assert st.notice != ""
+}
+
+test "la vista del desinstalador se dibuja a 960x640 con lista y detalle" {
+    let st = AppState.new("/Users/ana", .Light, false, VolumeStats { valid: 1 }, 0)
+    st.permission = .PartialAccepted
+    st.section = .Uninstaller
+    let apps: Vec<InstalledApp> = []
+    for i in 0..50 { apps.push(listed_app("Aplicacion$i", "/Applications/Aplicacion$i.app", 1000 - i)) }
+    apps[0].related.push(AppRelatedFile { path: "/Users/ana/Library/Caches/zz.example.Aplicacion0", is_dir: true, role: .Cache, confidence: .BundleIdExact, reason: "Coincide exactamente con el identificador de la app", selected: true })
+    apps[0].inspection_notes = ["Sin Acceso total al disco no se revisan los contenedores."]
+    st.apply_done(.InstalledAppsLoaded(move apps))
+    st.handle_msg(.ToggleAppDetails)
+
+    let w = ui.Scene.open<Msg>(4096, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(st, mut sh, ui.OutlineText {}) { s, mut v => draw_window(.Main, s, mut v) }
+    assert w.slab.v.decl.len() > 100
+}

@@ -1,0 +1,461 @@
+/// Motor de escaneo macOS basado en `getattrlistbulk(2)`.
+/// Adaptado de Leech — Copyright (c) 2026 Cyril Tovena (Licencia MIT).
+/// Escanea en paralelo hasta 8 hilos, evita archivos en la nube (`DATALESS`) y cruces de montaje,
+/// deduplica clones APFS/hardlinks, detecta marcas de seguridad (`CacheStorage`, `LocalHistory`, SQLite)
+/// y envía lotes progresivos para mantener la UI fluida.
+namespace macsweep
+
+/// Archivos a partir de este tamaño obtienen nodo propio en `Disk` (para Explorador y Archivos grandes).
+/// Los archivos pequeños siguen sumando a su carpeta y el desinstalador los verifica con `lstat` puntual.
+pub const BIG_FILE: u64 = 1_000_000
+priv const MAX_WORKERS: u64 = 8
+priv const CHUNK: u64 = 256 * 1024
+/// Flag `SF_DATALESS` en macOS: el contenido está en iCloud; listarlo dispararía descargas.
+pub const DATALESS: u32 = 0x4000_0000
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// Marcas de contenido detectadas durante el escaneo (incluso en archivos < 1 MB)
+/// y propagadas hacia arriba en `Disk.finish()`.
+pub const FLAG_HAS_CACHE_STORAGE: u8 = 1
+pub const FLAG_HAS_LOCAL_HISTORY: u8 = 2
+pub const FLAG_HAS_SQLITE: u8 = 4
+
+/// Códigos POSIX en macOS para clasificar errores de lectura.
+priv const EPERM_MAC: i32 = 1
+priv const ENOENT_MAC: i32 = 2
+priv const EACCES_MAC: i32 = 13
+priv const ENOTDIR_MAC: i32 = 20
+
+/// Atributos pedidos a `getattrlistbulk(2)` por cada entrada de carpeta (`<sys/attr.h>`).
+@repr(C) @derive(Copy)
+priv struct BulkWant {
+    groups: u16 = 5
+    reserved: u16 = 0
+    /// Returned attrs, error, name, dev, obj type, mod time, flags, inode.
+    common: u32 = 0xA204_040B
+    volume: u32 = 0
+    /// Mount status.
+    dir: u32 = 0x4
+    /// Link count and allocated size.
+    file: u32 = 0x5
+    /// Clone ID and clone count.
+    more: u32 = 0x1100
+}
+
+/// No seguir enlaces simbólicos y habilitar `BulkWant.more`.
+priv const BULK_OPTIONS: u64 = 0x21
+
+pub shareable extern service BulkFs {
+    priv fn read_some(fd: i32, mut want: BulkWant, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"
+}
+
+@derive(Copy, Eq)
+pub struct EntryId {
+    pub device: u64 = 0
+    pub ino: u64 = 0
+    pub seconds: u32 = 0
+    pub nanos: u32 = 0
+}
+
+priv struct BulkEntry {
+    end: u64
+    name_at: u64 = 0
+    name_end: u64 = 0
+    failed: bool = false
+    regular: bool = false
+    dir: bool = false
+    mounted: bool = false
+    flags: u32 = 0
+    device: u64 = 0
+    ino: u64 = 0
+    links: u32 = 1
+    clone_id: u64 = 0
+    clones: u32 = 0
+    bytes: u64 = 0
+    modified: u32 = 0
+    nanos: u32 = 0
+}
+
+priv fn skip_entry(e: BulkEntry) -> bool {
+    e.mounted || (e.flags & DATALESS) != 0
+}
+
+priv fn decode_entry(raw: [u8], at: u64) -> BulkEntry {
+    let e = BulkEntry { end: at + std.bytes.load_u32_le(raw, at).to_u64() }
+    let common = std.bytes.load_u32_le(raw, at + 4)
+    let dir = std.bytes.load_u32_le(raw, at + 12)
+    let file = std.bytes.load_u32_le(raw, at + 16)
+    let more = std.bytes.load_u32_le(raw, at + 20)
+    let q = at + 24
+    if (common & 0x2000_0000) != 0 { e.failed = std.bytes.load_u32_le(raw, q) != 0; q += 4 }
+    if (common & 0x8) == 0 { e.failed = true }
+    if (common & 0x1) != 0 {
+        e.name_at = q + std.bytes.load_u32_le(raw, q).to_u64()
+        e.name_end = e.name_at + std.bytes.load_u32_le(raw, q + 4).to_u64().saturating_sub(1)
+        q += 8
+    }
+    if (common & 0x2) != 0 { e.device = std.bytes.load_u32_le(raw, q).to_u64(); q += 4 }
+    if (common & 0x8) != 0 {
+        let kind = std.bytes.load_u32_le(raw, q)
+        e.regular = kind == 1
+        e.dir = kind == 2
+        q += 4
+    }
+    if (common & 0x400) != 0 {
+        e.modified = clamp_seconds(std.bytes.load_u64_le(raw, q).to_i64())
+        e.nanos = std.bytes.load_u32_le(raw, q + 8)
+        q += 16
+    }
+    if (common & 0x4_0000) != 0 { e.flags = std.bytes.load_u32_le(raw, q); q += 4 }
+    if (common & 0x200_0000) != 0 { e.ino = std.bytes.load_u64_le(raw, q); q += 8 }
+    if (dir & 0x4) != 0 { e.mounted = std.bytes.load_u32_le(raw, q) != 0; q += 4 }
+    if (file & 0x1) != 0 { e.links = std.bytes.load_u32_le(raw, q); q += 4 }
+    if (file & 0x4) != 0 { e.bytes = std.num.max(std.bytes.load_u64_le(raw, q).to_i64(), 0).to_u64(); q += 8 }
+    if (more & 0x100) != 0 { e.clone_id = std.bytes.load_u64_le(raw, q); q += 8 }
+    if (more & 0x1000) != 0 { e.clones = std.bytes.load_u32_le(raw, q) }
+    e
+}
+
+priv fn clamp_seconds(time: i64) -> u32 {
+    std.num.clamp(time, 0, 0xFFFF_FFFF).to_u32()
+}
+
+priv fn detect_entry_flags(name: [u8], is_dir: bool) -> u8 {
+    let s = std.text.ascii_lower_str(std.text.from_utf8_lossy(name))
+    if is_dir {
+        if s == "cachestorage" { return FLAG_HAS_CACHE_STORAGE }
+        if s == "localhistory" { return FLAG_HAS_LOCAL_HISTORY }
+        return 0
+    }
+    if s.ends_with(".sqlite") || s.ends_with(".sqlite3") || s.ends_with(".db") {
+        return FLAG_HAS_SQLITE
+    }
+    0
+}
+
+priv struct Work {
+    id: u32
+    path: std.bytes.Bytes
+    identity: EntryId = EntryId {}
+}
+
+pub const ERR_DENIED_TCC: u8 = 1
+pub const ERR_DENIED_SYSTEM: u8 = 2
+pub const ERR_SCAN_ERROR: u8 = 4
+pub const ERR_SKIPPED: u8 = 8
+
+@derive(Copy)
+pub struct Listed {
+    pub identity: EntryId = EntryId {}
+    pub id: u32
+    pub loose: u64
+    pub files: u32
+    pub newest: u32
+    pub kids_at: u32
+    pub kids_end: u32 = 0
+    pub links_at: u32
+    pub links_end: u32 = 0
+    pub flags: u8 = 0
+    pub err_flags: u8 = 0
+}
+
+@derive(Copy)
+pub struct Kid {
+    pub id: u32
+    pub name_at: u32
+    pub name_len: u16
+    pub dir: bool
+    pub bytes: u64
+    pub newest: u32
+}
+
+@derive(Copy)
+pub struct SharedLink {
+    pub shared: u64
+    pub id: u32
+    pub bytes: u64
+}
+
+pub struct Batch {
+    pub listed: Vec<Listed>
+    pub kids: Vec<Kid>
+    pub links: Vec<SharedLink>
+    pub names: std.bytes.Bytes
+}
+
+pub fn Batch.new() -> Batch {
+    Batch { listed: [], kids: [], links: [], names: std.bytes.Bytes.new() }
+}
+
+priv fn Batch.add_kid(mut b: Batch, id: u32, name: [u8], dir: bool, bytes: u64, newest: u32) {
+    let name_at = b.names.len().to_u32()
+    b.names.push_bytes(name)
+    b.kids.push(Kid { id, name_at, name_len: name.len.to_u16(), dir, bytes, newest })
+}
+
+pub struct Scan {
+    priv todo: std.sync.Channel<Work>
+    priv found: std.sync.Channel<Batch>
+    priv open: std.sync.Atomic<u64>
+    priv next_id: std.sync.Atomic<u32>
+    priv idle: std.sync.Atomic<u32>
+    priv stop: std.sync.Atomic<bool>
+    /// En modo parcial (sin Acceso total al disco), omitimos carpetas TCC conocidas
+    /// que pueden disparar diálogos en cascada o bloquear el listado.
+    pub partial_mode: bool = false
+    pub home: str = ""
+}
+
+pub fn Scan.new(home: str, partial_mode: bool) -> Scan {
+    Scan {
+        todo: std.sync.Channel.unbounded<Work>()
+        found: std.sync.Channel.unbounded<Batch>()
+        open: std.sync.Atomic.new(0u64)
+        next_id: std.sync.Atomic.new(1u32)
+        idle: std.sync.Atomic.new(0u32)
+        stop: std.sync.Atomic.new(false)
+        partial_mode
+        home: normalize_home(home)
+    }
+}
+
+pub fn Scan.close(move s: Scan) {
+    let Scan { todo, found, .. } = move s
+    (move todo).release()
+    (move found).release()
+}
+
+pub fn Scan.cancel(s: Scan) {
+    s.stop.store(true, .Release)
+}
+
+pub fn Scan.is_cancelled(s: Scan) -> bool {
+    s.stop.load(.Acquire)
+}
+
+/// Espera el siguiente lote de carpetas escaneadas; devuelve `.None` cuando termina el escaneo.
+pub fn Scan.next_batch(s: Scan) -> Option<Batch> {
+    try { .Some(s.found.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+}
+
+/// Normaliza `HOME` eliminando cualquier `/` final superfluo.
+pub fn normalize_home(home: str) -> str {
+    let s = home.clone()
+    while s.len() > 1 && s.ends_with("/") {
+        s = s[0..s.len() - 1].clone()
+    }
+    s
+}
+
+/// Convierte `/` al volumen real de datos en macOS (`/System/Volumes/Data`).
+pub fn real_root(root: str) -> str {
+    if root == "/" { "/System/Volumes/Data" } else { root.clone() }
+}
+
+/// Convierte una ruta bajo `/System/Volumes/Data/...` a la ruta habitual de macOS (`/...`).
+pub fn usual_path(path: str) -> str {
+    let data = "/System/Volumes/Data"
+    if path == data { return "/" }
+    if path.starts_with("$data/") { return path[data.len()..path.len()].clone() }
+    path.clone()
+}
+
+/// Carpetas que en macOS suelen provocar avisos TCC repetidos o bloqueos cuando no hay
+/// Acceso total al disco. En modo parcial se omiten y se contabilizan como `denied_tcc`.
+pub fn is_tcc_gated_path(usual: str, home: str) -> bool {
+    if home == "" || !usual.starts_with("$home/") { return false }
+    let rel = usual[home.len()..usual.len()].clone()
+    let lower = std.text.ascii_lower_str(rel)
+    if lower.ends_with(".photoslibrary") { return true }
+    match rel {
+        "/Library/Containers" | "/Library/Group Containers" | "/Library/Mail" |
+        "/Library/Messages" | "/Library/Safari" | "/Library/Calendars" |
+        "/Library/Reminders" | "/Library/Cookies" | "/Library/HomeKit" |
+        "/Library/IdentityServices" | "/Library/Suggestions" |
+        "/Library/Mobile Documents" | "/Library/CloudStorage" |
+        "/Library/Application Support/MobileSync" |
+        "/Library/Application Support/CloudDocs" |
+        "/Library/Application Support/AddressBook" |
+        "/Library/Application Support/com.apple.TCC" |
+        "/Desktop" | "/Documents" | "/Downloads" => true
+        _ => false
+    }
+}
+
+/// Distingue entre una carpeta reservada por macOS y una carpeta de privacidad del usuario (TCC).
+pub fn is_system_reserved_path(usual: str) -> bool {
+    usual.starts_with("/private/var/") || usual == "/private/var" ||
+        usual.starts_with("/private/etc/") || usual == "/private/etc" ||
+        usual.starts_with("/System/") || usual == "/System" ||
+        usual.starts_with("/Library/Application Support/com.apple.TCC") ||
+        usual.starts_with("/.Spotlight-V100") || usual.starts_with("/.fseventsd") ||
+        usual.starts_with("/.DocumentRevisions-V100") || usual.starts_with("/.TemporaryItems")
+}
+
+pub fn Scan.run(s: Scan, root: str) needs { std.tasks.Tasks, std.os.Libc, BulkFs } {
+    s.open.store(1, .Release)
+    let path = std.bytes.Bytes.with_capacity(root.len())
+    path.push_str(root)
+    let _ = s.todo.send(Work { id: 0, path })
+    let n = std.num.clamp(std.os.cpu_count(), 2, MAX_WORKERS)
+    std.tasks.parallel_for(n, |_: u64| -> () { list_all(s) })
+    s.found.close()
+}
+
+/// Fusiona lotes disponibles en `d` respetando un presupuesto en nanosegundos (p. ej. 5 ms/frame).
+/// Devuelve `false` cuando el escaneo ha terminado y todos los lotes se han fusionado.
+pub fn Scan.merge_into(s: Scan, mut d: Disk, budget_ns: u64) -> bool {
+    let start = std.perf.now_ns()
+    loop {
+        let got = s.found.try_recv()
+        if got is .Ok(batch) {
+            d.merge(move batch)
+        } else {
+            if s.is_cancelled() { d.mark_cancelled() }
+            return !(s.found.is_closed() && s.found.len() == 0)
+        }
+        if std.perf.now_ns() - start > budget_ns { return true }
+        continue()
+    }
+}
+
+priv fn list_all(s: Scan) needs { std.os.Libc, BulkFs } {
+    let mine: Vec<Work> = []
+    let buf = std.bytes.Bytes.zeroed(CHUNK)
+    let out = Batch.new()
+    let sent = std.perf.now_ns()
+    loop {
+        if mine.is_empty() {
+            s.send(mut out)
+            let _ = s.idle.fetch_add(1, .AcqRel)
+            let got = try { s.todo.recv()? } catch { std.sync.ChannelClosed {} => return }
+            let _ = s.idle.fetch_sub(1, .AcqRel)
+            mine.push(move got)
+        }
+        let job = try { mine.pop()? } catch { NotFound {} => continue() }
+        let known = mine.len()
+        if !s.stop.load(.Acquire) { s.list_dir(job, mut buf, mut mine, mut out) }
+        let added = mine.len() - known
+        let now = std.perf.now_ns()
+        if out.listed.len() >= 512 || now - sent > 30_000_000 { s.send(mut out); sent = now }
+        if added > 0 { let _ = s.open.fetch_add(added, .AcqRel) }
+        if s.open.fetch_sub(1, .AcqRel) == 1 { s.send(mut out); s.todo.close() }
+        if mine.len() > 1 && s.idle.load(.Acquire) > 0 {
+            let half = mine.len() / 2
+            let given: u64 = 0
+            let keep: Vec<Work> = []
+            for w in move mine {
+                if given < half { let _ = s.todo.send(move w); given += 1 }
+                else { keep.push(move w) }
+            }
+            mine = move keep
+        }
+        continue()
+    }
+}
+
+priv fn Scan.send(s: Scan, mut out: Batch) {
+    if out.listed.is_empty() { return }
+    let full = std.mem.replace(mut out, Batch.new())
+    let _ = s.found.send(move full)
+}
+
+priv fn classify_errno(code: i32, usual: str, mut me: Listed) {
+    if code == ENOENT_MAC || code == ENOTDIR_MAC { return }
+    if code == EACCES_MAC {
+        me.err_flags = me.err_flags | ERR_DENIED_SYSTEM
+        return
+    }
+    if code == EPERM_MAC {
+        let bit = if is_system_reserved_path(usual) { ERR_DENIED_SYSTEM } else { ERR_DENIED_TCC }
+        me.err_flags = me.err_flags | bit
+        return
+    }
+    me.err_flags = me.err_flags | ERR_SCAN_ERROR
+}
+
+priv fn Scan.list_dir(s: Scan, job: Work, mut buf: std.bytes.Bytes, mut mine: Vec<Work>, mut out: Batch) needs { std.os.Libc, BulkFs } {
+    let me = Listed {
+        id: job.id
+        identity: job.identity
+        loose: 0
+        files: 0
+        newest: 0
+        kids_at: out.kids.len().to_u32()
+        links_at: out.links.len().to_u32()
+    }
+    let path_str = std.text.from_utf8_lossy(job.path.view_of())
+    let usual = usual_path(path_str)
+
+    if s.partial_mode && job.id != 0 && is_tcc_gated_path(usual, s.home) {
+        me.err_flags = me.err_flags | ERR_DENIED_TCC
+        me.kids_end = out.kids.len().to_u32()
+        me.links_end = out.links.len().to_u32()
+        out.listed.push(me)
+        return
+    }
+
+    try {
+        let dir = std.os.DirFd.open_path_bytes(job.path.view_of(), false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        loop {
+            if s.stop.load(.Acquire) { break }
+            let want = BulkWant {}
+            let n = {
+                let into: [u8] = buf.slice_mut(0, CHUNK)
+                BulkFs.read_some(dir.raw_fd(), mut want, mut into, BULK_OPTIONS)?
+            }
+            if n <= 0 { break }
+            let raw: [u8] = buf.view_of()
+            let at: u64 = 0
+            for _ in 0..n.to_u64() {
+                let e = decode_entry(raw, at)
+                at = e.end
+                if e.failed || e.name_end == e.name_at {
+                    me.err_flags = me.err_flags | ERR_SCAN_ERROR
+                    continue
+                }
+                s.add_entry(job, e, raw[e.name_at..e.name_end], mut mine, mut out, mut me)
+            }
+        }
+    } catch {
+        std.os.Errno { code } => classify_errno(code, usual, mut me)
+    }
+
+    me.kids_end = out.kids.len().to_u32()
+    me.links_end = out.links.len().to_u32()
+    out.listed.push(me)
+}
+
+priv fn Scan.add_entry(s: Scan, job: Work, e: BulkEntry, name: [u8], mut mine: Vec<Work>, mut out: Batch, mut me: Listed) {
+    me.flags = me.flags | detect_entry_flags(name, e.dir)
+    if skip_entry(e) {
+        me.err_flags = me.err_flags | ERR_SKIPPED
+        if e.dir { return }
+    }
+    if e.dir {
+        let id = s.next_id.fetch_add(1, .Relaxed)
+        out.add_kid(id, name, true, 0, 0)
+        let path = std.bytes.Bytes.with_capacity(job.path.len() + name.len + 1)
+        path.push_bytes(job.path.view_of())
+        if path.byte(path.len() - 1) != '/' { path.push_byte('/') }
+        path.push_bytes(name)
+        let identity = EntryId { device: e.device, ino: e.ino, seconds: e.modified, nanos: e.nanos }
+        mine.push(Work { id, path, identity })
+        return
+    }
+    me.files += 1
+    me.newest = std.num.max(me.newest, e.modified)
+    let shared = e.links > 1 || e.clones > 1
+    let id = job.id
+    if e.bytes >= BIG_FILE {
+        id = s.next_id.fetch_add(1, .Relaxed)
+        out.add_kid(id, name, false, if shared { 0 } else { e.bytes }, e.modified)
+    } else if !shared {
+        me.loose += e.bytes
+    }
+    // En APFS, inodes y clone IDs comparten el contador del volumen: el primer clone ID es el inode.
+    if shared && e.bytes > 0 {
+        out.links.push(SharedLink { shared: if e.clones > 1 { e.clone_id } else { e.ino }, id, bytes: e.bytes })
+    }
+}

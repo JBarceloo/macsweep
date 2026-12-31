@@ -1,0 +1,223 @@
+/// Vista 3: Limpieza conservadora de cachés con flujo de 3 estados:
+/// Seleccionado -> En la Papelera (aún ocupa) -> Liberado.
+/// La barra de acciones se fija fuera del scroll (`draw_caches_bottom_bar`) y el diálogo
+/// de confirmación se monta en el stack raíz (`draw_confirm_trash_dialog`).
+namespace macsweep
+
+pub fn draw_caches(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    v.text("ca_title", "Limpieza de cachés", text_style(mut v, 24.0, ui.FACE_BOLD, pal.text))
+    v.text(
+        "ca_sub",
+        "Todo se mueve siempre a la Papelera tras tu confirmación. El espacio se libera al vaciar la Papelera.",
+        text_style(mut v, 13.5, ui.FACE_REGULAR, pal.muted),
+    )
+
+    if s.trash_ui is .InTrash(report) {
+        if report.app_name == "" { draw_in_trash_banner(report, s.app_names, pal, s.theme, mut v) }
+    } else if s.trash_ui is .Freed { bytes } {
+        draw_freed_banner(bytes, pal, s.theme, mut v)
+    }
+
+    if !s.scan_done {
+        let msg = if s.scanning { "Esperando a que termine el análisis del disco…" } else { "Ejecuta un análisis para detectar cachés limpiables." }
+        ui.kit.callout(mut v, "ca_wait", .Info, "Análisis necesario", msg, s.theme)
+        return
+    }
+
+    if s.disk.cancelled {
+        ui.kit.empty_state(
+            mut v,
+            "ca_cancelled",
+            "exclamationmark.triangle",
+            "Análisis incompleto",
+            "El análisis se canceló antes de terminar. Para evitar borrar datos no regenerables, ejecuta un análisis completo primero.",
+            "Ejecutar análisis completo",
+            s.theme,
+            .Some(.StartFullScan),
+        )
+        return
+    }
+
+    if s.breakdown.cache_candidates.is_empty() {
+        ui.kit.empty_state(
+            mut v,
+            "ca_empty",
+            "checkmark.circle",
+            "Todo limpio",
+            "No se encontraron cachés limpiables de gran tamaño en este momento.",
+            "Abrir Papelera en Finder",
+            s.theme,
+            .Some(.OpenTrash),
+        )
+        return
+    }
+
+    draw_cache_group(s, .Safe, "Seguro de limpiar", "Cachés regenerables verificadas de aplicaciones cerradas.", pal, mut v)
+    draw_cache_group(s, .Review, "Revisar antes de limpiar", "Desmarcados por defecto: cachés de apps abiertas, no verificadas, instaladores o estado de ventanas.", pal, mut v)
+}
+
+/// Barra inferior fija fuera del scroll (M7).
+pub fn draw_caches_bottom_bar(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    let (sel_count, sel_bytes) = s.selected_cache_summary()
+    let bar_st = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        pad: ui.Insets { left: 24.0, top: 12.0, right: 24.0, bottom: 12.0, specified: true }
+    })
+    ui.kit.divider_oriented(mut v, "ca_bar_div", .Horizontal, s.theme)
+    v.row("ca_bottom_bar", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: bar_st }) { mut v =>
+        let summary = if sel_count == 0 {
+            "Ningún elemento seleccionado"
+        } else {
+            "Seleccionado: hasta ${size_text(sel_bytes)} (${count_items(sel_count)})"
+        }
+        v.text("ca_sel_txt", summary, text_style(mut v, 14.0, ui.FACE_SEMIBOLD, pal.text))
+        v.rect("ca_tb_sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
+        let busy = s.is_moving_trash()
+        button(mut v, "ca_sel_safe", "Seleccionar seguras", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: busy }, s.theme, .SelectAllSafeCaches)
+        if sel_count > 0 {
+            button(mut v, "ca_clear", "Quitar selección", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: busy }, s.theme, .ClearCacheSelection)
+        }
+        let btn_lbl = if s.trash_ui is .Preparing { "Verificando…" }
+            else if s.trash_ui is .Moving { "Moviendo…" }
+            else { "Revisar y limpiar…" }
+        button(
+            mut v,
+            "ca_review_btn",
+            btn_lbl,
+            ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: sel_count == 0 || busy },
+            s.theme,
+            .OpenConfirmTrash,
+        )
+    }
+}
+
+/// Diálogo de confirmación montado en el stack raíz de `draw_window` (C1 + M5).
+pub fn draw_confirm_trash_dialog(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
+    let open = s.trash_ui is .Confirming { .. }
+    ui.kit.dialog(mut v, "ca_confirm_dlg", open, "¿Mover a la Papelera?", s.theme, .CloseConfirmTrash) { mut v =>
+        if s.trash_ui is .Confirming { plan, safe_count, safe_bytes, review_count, review_bytes, skipped_running, .. } {
+            let total_count = plan.len()
+            let total_bytes = safe_bytes + review_bytes
+            v.col("dlg_body", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                v.text(
+                    "dlg_sum",
+                    "A tu Papelera de macOS: ${count_items(total_count)} (hasta ${size_text(total_bytes)}).",
+                    text_style(mut v, 14.0, ui.FACE_SEMIBOLD, pal.text),
+                )
+                if safe_count > 0 {
+                    v.text("dlg_safe", "• Cachés seguras: ${count_items(safe_count)} (${size_text(safe_bytes)})", text_style(mut v, 13.0, ui.FACE_REGULAR, pal.text))
+                }
+                if review_count > 0 {
+                    v.text("dlg_rev", "• De «Revisar»: ${count_items(review_count)} (${size_text(review_bytes)})", text_style(mut v, 13.0, ui.FACE_SEMIBOLD, pal.text))
+                    ui.kit.callout(mut v, "dlg_rev_warn", .Warn, "Incluye elementos de revisión", "Algunos archivos marcados pueden contener datos locales o instaladores. Revisa que no los necesites.", s.theme)
+                }
+                if !skipped_running.is_empty() {
+                    v.text("dlg_run", "Omitidos por estar abiertos ahora: ${skipped_running.len()} elemento(s).", text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted))
+                }
+                v.text(
+                    "dlg_note",
+                    "Podrás restaurar cualquier archivo desde la Papelera. El espacio se liberará cuando decidas vaciarla.",
+                    text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted),
+                )
+                let det_lbl = if s.show_confirm_details { "Ocultar rutas exactas" } else { "Ver rutas exactas ($total_count)" }
+                button(mut v, "dlg_det_btn", det_lbl, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .ToggleConfirmDetails)
+                if s.show_confirm_details {
+                    v.scroll("dlg_paths", ui.Box { w: .Fill, h: .Fixed(130.0) }) { mut v =>
+                        v.col("dlg_paths_c", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            for idx in 0..plan.len() {
+                                let it = plan[idx]
+                                v.text("dp_$idx", "• ${it.path} (${size_text(it.bytes)})", text_style(mut v, 11.5, ui.FACE_MONO, pal.muted))
+                            }
+                        }
+                    }
+                }
+                v.row("dlg_btns", ui.Box { w: .Fill, h: .Hug, gap: 10.0, justify: .End }) { mut v =>
+                    button(mut v, "dlg_cancel", "Cancelar", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, s.theme, .CloseConfirmTrash)
+                    button(mut v, "dlg_go", "Mover a la Papelera", ui.kit.ButtonStyle { kind: .Danger, size: .Md }, s.theme, .ConfirmMoveToTrash)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_cache_group(s: AppState, tier: CacheTier, title: str, subtitle: str, pal: ui.Theme, mut v: ui.View<Msg>) {
+    let items: Vec<u64> = []
+    for i in 0..s.breakdown.cache_candidates.len() {
+        if s.breakdown.cache_candidates[i].tier == tier { items.push(i) }
+    }
+    if items.is_empty() { return }
+
+    let gkey = match tier { .Safe => "grp_safe", .Review => "grp_rev" }
+    ui.kit.card_titled(mut v, gkey, title, subtitle, .Default, s.theme) { mut v =>
+        for idx in items {
+            let c = s.breakdown.cache_candidates[idx]
+            let checked = s.selected_caches.contains(c.node)
+            let key = "${gkey}_$idx"
+            v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.col("${key}_l", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    checkbox(mut v, "${key}_cb", c.title, "${c.title}, ${size_text(c.bytes)}", checked, .ToggleCacheItem(c.node), s.theme)
+                    v.text("${key}_ex", c.explanation, text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
+                }
+                v.text("${key}_sz", size_text(c.bytes), text_style(mut v, 13.5, ui.FACE_SEMIBOLD, pal.text))
+                button(mut v, "${key}_fnd", "Finder", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .RevealNode(c.node))
+                v.describe_label("Mostrar en Finder: ${c.title}")
+            }
+            v.rect("${key}_g", ui.Box { w: .Fill, h: .Fixed(6.0) })
+        }
+    }
+}
+
+priv fn draw_in_trash_banner(report: TrashReport, app_names: std.Map<str, str>, pal: ui.Theme, theme: ui.tokens.Theme, mut v: ui.View<Msg>) {
+    let total = report.moved_count + report.failed_count
+    let title = if report.moved_count == 0 {
+        "No se pudo mover ningún elemento ($total omitidos)"
+    } else if report.failed_count == 0 {
+        "Falta un paso: vacía la Papelera (${report.moved_count} movidos · hasta ${size_text(report.moved_bytes)})"
+    } else {
+        "Resultado parcial: ${report.moved_count} de $total movidos a la Papelera (${report.failed_count} omitidos)"
+    }
+    ui.kit.card_toned(mut v, "trash_done_card", .Elevated, theme) { mut v =>
+        v.col("td_col", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.text("td_h", title, text_style(mut v, 14.5, ui.FACE_SEMIBOLD, pal.text))
+            if report.moved_count > 0 {
+                v.text(
+                    "td_d",
+                    "En la Papelera (aún ocupa espacio). Vacíala en Finder y pulsa «Ya la vacié» para comprobar el espacio liberado.",
+                    text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted),
+                )
+            }
+            if !report.failures.is_empty() {
+                let show_f = std.num.min(report.failures.len(), 5)
+                for i in 0..show_f {
+                    let f = report.failures[i]
+                    v.text("td_fail_$i", "• ${moved_name(f.path, app_names)}: ${f.reason}", text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
+                }
+                if report.failures.len() > show_f {
+                    v.text("td_more_f", "… y ${report.failures.len() - show_f} más.", text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
+                }
+            }
+            if !report.log_warnings.is_empty() {
+                v.text("td_log_w", "Aviso: no se pudo guardar el registro local de ${report.log_warnings.len()} elemento(s).", text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted))
+            }
+            v.row("td_btns", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                if report.moved_count > 0 {
+                    button(mut v, "td_open", "Abrir Papelera en Finder", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, .OpenTrash)
+                    button(mut v, "td_chk", "Ya la vacié", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .CheckTrashEmptied)
+                }
+                button(mut v, "td_ok", "Cerrar", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .DismissTrashBanner)
+            }
+        }
+    }
+}
+
+priv fn draw_freed_banner(bytes: u64, pal: ui.Theme, theme: ui.tokens.Theme, mut v: ui.View<Msg>) {
+    ui.kit.card_toned(mut v, "trash_freed_card", .Elevated, theme) { mut v =>
+        v.row("tf_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            v.col("tf_col", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                v.text("tf_h", "Espacio liberado: hasta ${size_text(bytes)}", text_style(mut v, 14.5, ui.FACE_SEMIBOLD, pal.text))
+                v.text("tf_d", "Los archivos ya no están en la Papelera y el espacio libre del disco se ha actualizado.", text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted))
+            }
+            button(mut v, "tf_ok", "Cerrar", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .DismissTrashBanner)
+        }
+    }
+}

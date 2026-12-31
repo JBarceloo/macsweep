@@ -1,0 +1,167 @@
+/// Pruebas unitarias de Fase 2: filtros, permisos, limpieza bloqueada tras cancelación,
+/// protección contra `TrashCompleted` con `gen` antiguo, apps abiertas y flujo de 3 estados.
+namespace macsweep
+
+priv fn add_synth_p2(mut d: Disk, parent: u32, name: str, dir: bool, bytes: u64) -> u32 {
+    let id = d.nodes.len().to_u32()
+    let name_at = d.names.len().to_u32()
+    d.names.push_str(name)
+    d.nodes.push(Node {
+        bytes: 0
+        parent
+        first: NONE
+        next: d.nodes[parent.to_u64()].first
+        name_at
+        newest: 1_700_000_000
+        name_len: name.len().to_u16()
+        dir
+        seen: true
+    })
+    d.nodes[parent.to_u64()].first = id
+    if bytes > 0 {
+        let at = id.to_u64()
+        loop {
+            d.nodes[at].bytes += bytes
+            if at == 0 { break }
+            at = d.nodes[at].parent.to_u64()
+            continue()
+        }
+    }
+    id
+}
+
+test "filtros de archivos grandes clasifican extensiones comunes correctamente" {
+    assert file_matches_filter("pelicula.MP4", .Videos)
+    assert file_matches_filter("instalador.dmg", .Installers)
+    assert file_matches_filter("backup.tar.gz", .Archives)
+    assert file_matches_filter("foto.HEIC", .Images)
+    assert file_matches_filter("base.bin", .Other)
+    assert !file_matches_filter("pelicula.mp4", .Other)
+    assert file_matches_filter("cualquiera.xyz", .All)
+}
+
+test "aceptar modo parcial dispara escaneo y al finalizar actualiza Resumen y caches" {
+    let st = AppState.new("/Users/ana", .Light, false, VolumeStats { container_total: 500_000_000_000, container_free: 200_000_000_000, data_used: 280_000_000_000, valid: 1 }, 0)
+    assert st.permission == .Undecided
+    assert !st.scanning
+    st.handle_msg(.UsePartialMode)
+    assert st.permission == .PartialAccepted
+    assert st.scanning
+    assert st.pending_jobs.len() == 1
+
+    let gen = st.scan_gen
+    st.apply_done(.ScanFinished { gen, cancelled: false, elapsed_ms: 420, snapshots: 1, volume: st.account.stats, has_fda: false, running_apps: std.Set.new() })
+    assert !st.scanning
+    assert st.scan_done
+    assert st.account.local_snapshots == 1
+    assert st.notice == ""
+}
+
+test "limpieza bloqueada tras cancelar analisis (A3)" {
+    let home = "/Users/ana"
+    let d = Disk.new("/System/Volumes/Data", 1_700_000_000)
+    let users = add_synth_p2(mut d, 0, "Users", true, 0)
+    let ana = add_synth_p2(mut d, users, "ana", true, 0)
+    let lib = add_synth_p2(mut d, ana, "Library", true, 0)
+    let caches = add_synth_p2(mut d, lib, "Caches", true, 0)
+    let _ = add_synth_p2(mut d, caches, "com.spotify.client", true, 80_000_000)
+    d.mark_cancelled()
+    let cands = collect_cache_candidates_with_running(d, home, std.Set.new())
+    assert cands.is_empty()
+}
+
+test "app abierta degrada su cache segura a Revisar (A4)" {
+    let home = "/Users/ana"
+    let d = Disk.new("/System/Volumes/Data", 1_700_000_000)
+    let users = add_synth_p2(mut d, 0, "Users", true, 0)
+    let ana = add_synth_p2(mut d, users, "ana", true, 0)
+    let lib = add_synth_p2(mut d, ana, "Library", true, 0)
+    let caches = add_synth_p2(mut d, lib, "Caches", true, 0)
+    let _ = add_synth_p2(mut d, caches, "com.spotify.client", true, 80_000_000)
+
+    let running: std.Set<str> = std.Set.new()
+    let _ = running.insert("com.spotify.client")
+    let cands = collect_cache_candidates_with_running(d, home, running)
+    assert cands.len() == 1
+    assert cands[0].tier == .Review
+    assert cands[0].title == "Caché de Spotify"
+}
+
+test "TrashCompleted con gen antiguo no corrompe el nuevo Disk (C2)" {
+    let home = "/Users/ana"
+    let st = AppState.new(home, .Dark, true, VolumeStats { container_total: 500_000_000_000, container_free: 300_000_000_000, data_used: 180_000_000_000, valid: 1 }, 0)
+    let _ = std.mem.replace(mut st.pending_jobs, [])
+
+    let d = Disk.new("/System/Volumes/Data", 1_700_000_000)
+    let docs = add_synth_p2(mut d, 0, "Documents", true, 50_000_000_000)
+    st.disk = move d
+    st.scan_gen = 5
+    st.scan_done = true
+    st.scanning = false
+
+    // Llega un TrashCompleted de gen=4 apuntando al id `docs`
+    let stale_rep = TrashReport {
+        moved_count: 1
+        failed_count: 0
+        moved_bytes: 90_000_000
+        moved: [MovedRecord { node: docs, source_path: "/Users/ana/Library/Caches/old", trash_path: "/Users/ana/.Trash/old", bytes: 90_000_000 }]
+    }
+    st.apply_done(.TrashCompleted { gen: 4, report: move stale_rep, volume: st.account.stats })
+    // Documents no debe haberse borrado del árbol nuevo (y se dispara reescaneo limpio)
+    assert st.scan_gen == 6
+    assert st.scanning
+}
+
+test "flujo completo de 3 estados (Seleccionado -> En Papelera -> Liberado) y bloqueo de reescaneo en Moving" {
+    let home = "/Users/ana"
+    let st = AppState.new(home, .Dark, true, VolumeStats { container_total: 500_000_000_000, container_free: 300_000_000_000, data_used: 180_000_000_000, valid: 1 }, 0)
+    let _ = std.mem.replace(mut st.pending_jobs, [])
+
+    let d = Disk.new("/System/Volumes/Data", 1_700_000_000)
+    let users = add_synth_p2(mut d, 0, "Users", true, 0)
+    let ana = add_synth_p2(mut d, users, "ana", true, 0)
+    let trash = add_synth_p2(mut d, ana, ".Trash", true, 10_000_000)
+    let lib = add_synth_p2(mut d, ana, "Library", true, 0)
+    let caches = add_synth_p2(mut d, lib, "Caches", true, 0)
+    let spot = add_synth_p2(mut d, caches, "com.spotify.client", true, 90_000_000)
+    st.disk = move d
+    st.scan_done = true
+    st.scanning = false
+    st.breakdown = compute_breakdown_with_running(st.disk, home, std.Set.new())
+
+    // 1. Seleccionar seguras y preparar plan inmutable
+    st.handle_msg(.QuickCleanSafe)
+    st.handle_msg(.OpenConfirmTrash)
+    assert st.trash_ui is .Preparing
+    assert st.pending_jobs.len() == 1
+
+    let gen = st.scan_gen
+    let plan: Vec<PlannedItem> = [PlannedItem {
+        node: spot, path: "/Users/ana/Library/Caches/com.spotify.client", is_dir: true,
+        bytes: 90_000_000, dev: 1, ino: 42, group: "Segura", reason: "Caché de Spotify"
+    }]
+    st.apply_done(.PlanPrepared { gen, plan, safe_count: 1, safe_bytes: 90_000_000, review_count: 0, review_bytes: 0, skipped_running: [] })
+    assert st.trash_ui is .Confirming { .. }
+
+    // 2. Confirmar movimiento y verificar que Reescanear queda bloqueado en Moving
+    let _ = std.mem.replace(mut st.pending_jobs, [])
+    st.handle_msg(.ConfirmMoveToTrash)
+    assert st.trash_ui is .Moving
+    st.handle_msg(.StartFullScan)
+    assert !st.scanning
+
+    // 3. Resultado -> En la Papelera (aún ocupa)
+    let rep = TrashReport {
+        moved_count: 1
+        failed_count: 0
+        moved_bytes: 90_000_000
+        moved: [MovedRecord { node: spot, source_path: "/Users/ana/Library/Caches/com.spotify.client", trash_path: "/Users/ana/.Trash/com.spotify.client", bytes: 90_000_000 }]
+    }
+    st.apply_done(.TrashCompleted { gen, report: move rep, volume: st.account.stats })
+    assert st.trash_ui is .InTrash(_)
+    assert st.disk.bytes(trash) == 100_000_000
+
+    // 4. Usuario vacía la Papelera -> Liberado
+    st.apply_done(.TrashEmptiedCheck { remaining: 0, unknown: 0, freed_bytes: 90_000_000, volume: st.account.stats })
+    assert st.trash_ui is .Freed { bytes: 90_000_000 }
+}

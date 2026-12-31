@@ -1,0 +1,227 @@
+/// Nombres humanos para carpetas, restos de apps y elementos del historial.
+/// La ruta real solo se enseña bajo «Ver detalles»; lo que no se reconoce conserva su nombre.
+namespace macsweep
+
+/// Nombre y explicación de una carpeta conocida; explicación "" si no se reconoce.
+pub fn folder_display(path: str, name: str, home: str, app_names: std.Map<str, str>) -> (str, str) {
+    if home != "" && path == home { return ("Inicio", "Tu carpeta personal.") }
+    match path {
+        "/Users" => return ("Usuarios", "Las carpetas personales de cada cuenta del Mac.")
+        "/Users/Shared" => return ("Compartido", "Archivos que comparten todas las cuentas.")
+        "/Applications" => return ("Aplicaciones", "Las apps instaladas en este Mac.")
+        "/Library" => return ("Biblioteca del Mac", "Datos que las apps comparten entre todas las cuentas.")
+        "/private" => return ("Archivos del sistema", "Archivos internos de macOS.")
+        "/private/var" => return ("Datos internos de macOS", "Bases de datos y temporales que gestiona macOS.")
+        "/private/var/folders" => return ("Temporales del sistema", "macOS los limpia por su cuenta.")
+        "/private/var/vm" => return ("Memoria virtual", "Espacio que macOS usa cuando falta memoria.")
+        "/private/tmp" => return ("Temporales", "Archivos de paso.")
+        "/System" => return ("macOS", "El sistema operativo.")
+        "/opt" | "/usr/local" => return ("Herramientas instaladas", "Programas instalados desde el Terminal.")
+        "/usr" => return ("Herramientas del sistema", "Utilidades de Terminal.")
+        _ => {}
+    }
+    let parent = parent_of(path)
+    if parent == "/Users" && path != home { return (name.clone(), "Carpeta de otra cuenta de este Mac.") }
+    if home != "" && parent == home {
+        match name {
+            "Desktop" => return ("Escritorio", "Lo que tienes en el escritorio.")
+            "Documents" => return ("Documentos", "Tus documentos.")
+            "Downloads" => return ("Descargas", "Lo que has bajado de internet.")
+            "Movies" => return ("Vídeos", "Tus películas y grabaciones.")
+            "Music" => return ("Música", "Tu música.")
+            "Pictures" => return ("Fotos", "Tus imágenes y la fototeca.")
+            "Public" => return ("Público", "Carpeta para compartir con otros.")
+            "Library" => return ("Biblioteca", "Datos, ajustes y cachés de tus apps.")
+            "Applications" => return ("Aplicaciones (solo tuyas)", "Apps instaladas solo para tu cuenta.")
+            "Developer" => return ("Proyectos de desarrollo", "Código y herramientas de programación.")
+            ".Trash" => return ("Papelera", "Ocupa espacio hasta que la vacíes.")
+            _ => {}
+        }
+    }
+    let in_library = parent == "/Library" || (home != "" && parent == "$home/Library")
+    if in_library {
+        match name {
+            "Caches" => return ("Cachés", "Archivos temporales que las apps vuelven a crear.")
+            "Application Support" => return ("Datos de aplicaciones", "Datos internos y copias que guardan tus apps.")
+            "Containers" => return ("Datos privados de apps", "El espacio propio de cada app.")
+            "Group Containers" => return ("Datos compartidos entre apps", "Datos que usan varias apps de un mismo fabricante.")
+            "Logs" => return ("Registros", "Diarios que las apps usan para diagnosticar fallos.")
+            "Preferences" => return ("Preferencias", "Los ajustes de tus apps.")
+            "Developer" => return ("Herramientas de desarrollo", "Simuladores y compilaciones de Xcode.")
+            "Mail" => return ("Correo", "Mensajes y adjuntos de la app Mail.")
+            "Messages" => return ("Mensajes", "Conversaciones y adjuntos de Mensajes.")
+            "Mobile Documents" => return ("iCloud Drive", "La copia en este Mac de tus archivos de iCloud.")
+            "CloudStorage" => return ("Almacenamiento en la nube", "Archivos de servicios como Drive o Dropbox.")
+            "Saved Application State" => return ("Ventanas guardadas", "Recuerda qué ventanas tenías abiertas.")
+            "LaunchAgents" => return ("Arranque automático", "Programas que se abren solos.")
+            _ => {}
+        }
+    }
+    if name == "MobileSync" && parent.ends_with("/Application Support") {
+        return ("Copias de seguridad de iPhone y iPad", "Copias locales de tus dispositivos.")
+    }
+    let grand = parent_of(parent)
+    let holds_app_data = grand == "/Library" || (home != "" && grand == "$home/Library")
+    if holds_app_data {
+        if owner_name(name, app_names, false) is .Some(app) {
+            let what = match last_component(parent) {
+                "Caches" => "Caché de esta app."
+                "Containers" => "Datos privados de esta app."
+                "Application Support" => "Datos de esta app."
+                "Logs" => "Registros de esta app."
+                _ => ""
+            }
+            if what != "" { return (app, what) }
+        }
+    }
+    (name.clone(), "")
+}
+
+/// Migas de una carpeta en texto: «Este Mac › Inicio › Descargas».
+pub fn human_location(d: Disk, node: u32, home: str, app_names: std.Map<str, str>) -> str {
+    let parts: Vec<str> = []
+    let cur = node
+    while cur != 0 {
+        let (title, _) = folder_display(d.usual_path_of(cur), d.name(cur), home, app_names)
+        // «Usuarios» se sobreentiende delante de «Inicio».
+        parts.push(title)
+        if d.usual_path_of(cur) == home { break }
+        cur = d.parent(cur)
+    }
+    let out = if cur == 0 { "Este Mac" } else { "" }
+    for i in 0..parts.len() {
+        if out != "" { out.push(" › ") }
+        out.push(parts[parts.len() - 1 - i])
+    }
+    out
+}
+
+/// Nombre de la app dueña de un archivo con identificador (`id`, `id.plist`…), si se conoce.
+/// `prefix` acepta además `id.algo` (agentes de arranque y ayudantes).
+pub fn owner_name(entry: str, app_names: std.Map<str, str>, prefix: bool) -> Option<str> {
+    let low = std.text.ascii_lower_str(entry)
+    if app_names.lookup(low) is .Some(n) { return .Some(n) }
+    for suffix in [".plist", ".shipit", ".savedstate", ".binarycookies"] {
+        if low.ends_with(suffix) {
+            let bare = low[0..low.len() - suffix.len()].clone()
+            if app_names.lookup(bare) is .Some(n) { return .Some(n) }
+        }
+    }
+    if !prefix { return .None }
+    let ids: Vec<str> = []
+    for id in app_names.keys_view() { ids.push(id.clone()) }
+    let .Some(id) = best_matching_bundle_id(low, ids) else { return .None }
+    app_names.lookup(id)
+}
+
+/// «Caché de Fotolab» en vez de «Caché de org.example.fotolab».
+pub fn cache_title(current: str, path: str, app_names: std.Map<str, str>) -> str {
+    let entry = last_component(path)
+    let .Some(app) = owner_name(entry, app_names, false) else { return current.clone() }
+    let folder = last_component(parent_of(path))
+    let updater = std.text.ascii_lower_str(entry).ends_with(".shipit")
+    match folder {
+        "Caches" => if updater { "Actualizaciones de $app" } else { "Caché de $app" }
+        "Logs" => "Registros de $app"
+        "Saved Application State" => "Estado de ventanas de $app"
+        _ => current.clone()
+    }
+}
+
+/// Qué es un resto de una app, sin identificadores: «Caché», «Preferencias»…
+pub fn item_kind(path: str) -> str {
+    if std.text.ascii_lower_str(path).ends_with(".app") { return "Aplicación" }
+    let folder = last_component(parent_of(path))
+    match folder {
+        "Caches" => "Caché"
+        "Logs" => "Registros"
+        "Preferences" | "ByHost" => "Preferencias"
+        "Application Support" => "Datos de la app"
+        "Containers" => "Datos privados de la app"
+        "Group Containers" => "Datos compartidos de la app"
+        "Application Scripts" => "Scripts de la app"
+        "LaunchAgents" | "LaunchDaemons" => "Arranque automático"
+        "PrivilegedHelperTools" => "Ayudante del sistema"
+        "Saved Application State" => "Ventanas guardadas"
+        "HTTPStorages" => "Datos de conexión"
+        "Cookies" => "Cookies"
+        "WebKit" => "Datos web"
+        _ => if path.contains("/Library/Caches/") { "Caché" }
+            else if path.contains("/Library/Application Support/") { "Datos de la app" }
+            else { last_component(path) }
+    }
+}
+
+/// Título de cada ruta de una lista; si dos se llaman igual se numeran.
+pub fn item_titles(paths: Vec<str>) -> Vec<str> {
+    let totals: std.Map<str, u64> = std.Map.new()
+    for p in paths {
+        let k = item_kind(p)
+        totals.insert(k.clone(), (totals.get(k) ?? 0) + 1)
+    }
+    let seen: std.Map<str, u64> = std.Map.new()
+    let out: Vec<str> = []
+    for p in paths {
+        let k = item_kind(p)
+        if (totals.get(k) ?? 0) < 2 {
+            out.push(k)
+        } else {
+            let n = (seen.get(k) ?? 0) + 1
+            seen.insert(k.clone(), n)
+            out.push("$k $n")
+        }
+    }
+    out
+}
+
+/// Motivo sin identificadores ni rutas; el texto completo queda en «Ver detalles».
+pub fn plain_reason(reason: str) -> str {
+    let out = reason.clone()
+    // «… ejecuta algo fuera de la app: /ruta — revísalo»
+    let colon = try { out.find(": /")? } catch { NotFound {} => out.len() }
+    if colon < out.len() {
+        let rest = out[colon..out.len()].clone()
+        let dash = try { rest.find(" — ")? } catch { NotFound {} => rest.len() }
+        out = "${out[0..colon]}${rest[dash..rest.len()]}"
+    }
+    let open = try { out.find(" (")? } catch { NotFound {} => return out }
+    let tail = out[open..out.len()].clone()
+    let close = try { tail.find(")")? } catch { NotFound {} => return out }
+    // Solo se quitan los paréntesis que contienen un identificador (`a.b.c`).
+    if !tail[0..close].contains(".") { return out }
+    "${out[0..open]}${tail[close + 1..tail.len()]}"
+}
+
+/// Nombre humano de algo que se movió a la Papelera.
+pub fn moved_name(path: str, app_names: std.Map<str, str>) -> str {
+    let entry = last_component(path)
+    if std.text.ascii_lower_str(entry).ends_with(".app") {
+        return "Aplicación «${entry[0..entry.len() - 4]}»"
+    }
+    let parent = parent_of(path)
+    let folder = last_component(parent)
+    if folder == "Downloads" { return "Descarga: $entry" }
+    let kind = item_kind(path)
+    if kind == entry { return entry }
+    let bare = if std.text.ascii_lower_str(entry).ends_with(".plist") { entry[0..entry.len() - 6].clone() }
+        else if std.text.ascii_lower_str(entry).ends_with(".savedstate") { entry[0..entry.len() - 11].clone() }
+        else { entry.clone() }
+    let owner = owner_name(entry, app_names, folder == "LaunchAgents") ?? friendly_cache_name(bare)
+    "$kind de $owner"
+}
+
+pub fn parent_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() < 3 { return "/" }
+    let out = ""
+    for i in 1..parts.len() - 1 {
+        out.push("/")
+        out.push(parts[i])
+    }
+    out
+}
+
+pub fn last_component(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}

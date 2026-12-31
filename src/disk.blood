@@ -1,0 +1,354 @@
+/// Árbol compacto del disco escaneado.
+/// Adaptado de Leech — Copyright (c) 2026 Cyril Tovena (Licencia MIT).
+/// Mantiene totales incrementales, propagación de flags de seguridad, identidades `EntryId`
+/// de carpetas y actualización limpia tras mover elementos a la Papelera.
+namespace macsweep
+
+@derive(Copy)
+pub struct Node {
+    pub bytes: u64 = 0
+    pub parent: u32 = 0
+    pub first: u32 = NONE
+    pub next: u32 = NONE
+    pub name_at: u32 = 0
+    pub newest: u32 = 0
+    pub name_len: u16 = 0
+    pub flags: u8 = 0
+    pub dir: bool = false
+    pub seen: bool = false
+    pub incomplete: bool = false
+    pub files: u32 = 0
+}
+
+pub struct Disk {
+    pub root: str
+    pub nodes: Vec<Node>
+    pub names: std.bytes.Bytes
+    pub late: Vec<Batch> = []
+    pub counted: std.Set<u64> = std.Set.new()
+    pub dir_ids: std.Map<u32, EntryId> = std.Map.new()
+    pub files: u64 = 0
+    pub denied_tcc: u64 = 0
+    pub denied_system: u64 = 0
+    pub scan_errors: u64 = 0
+    pub skipped: u64 = 0
+    pub moved_to_trash_bytes: u64 = 0
+    pub cancelled: bool = false
+    pub now: u32
+}
+
+pub fn Disk.new(root: str, now: u32) -> Disk {
+    Disk {
+        root: root.clone()
+        nodes: [Node { dir: true, seen: true }]
+        names: std.bytes.Bytes.new()
+        now
+    }
+}
+
+pub fn Disk.mark_cancelled(mut d: Disk) {
+    d.cancelled = true
+    if !d.nodes.is_empty() { d.nodes[0].incomplete = true }
+}
+
+pub fn Disk.merge(mut d: Disk, move b: Batch) {
+    d.late.push(move b)
+    let left = d.late.len()
+    loop {
+        let again = std.mem.replace(mut d.late, [])
+        for o in move again {
+            let rest: Vec<Listed> = []
+            for l in o.listed {
+                if !d.add_folder(o, l) { rest.push(l) }
+            }
+            if !rest.is_empty() { d.late.push(Batch { listed: move rest, ..move o }) }
+        }
+        if d.late.is_empty() || d.late.len() == left { return }
+        left = d.late.len()
+        continue()
+    }
+}
+
+priv fn Disk.add_folder(mut d: Disk, b: Batch, l: Listed) -> bool {
+    let i = l.id.to_u64()
+    if i >= d.nodes.len() || !d.nodes[i].seen { return false }
+    d.nodes[i].newest = std.num.max(d.nodes[i].newest, l.newest)
+    d.nodes[i].files = l.files
+    d.nodes[i].flags = d.nodes[i].flags | l.flags
+    if l.id != 0 && l.identity.device != 0 && l.identity.ino != 0 {
+        d.dir_ids.insert(l.id, l.identity)
+    }
+    d.files += l.files.to_u64()
+    if l.err_flags != 0 {
+        let at = i
+        while !d.nodes[at].incomplete {
+            d.nodes[at].incomplete = true
+            if at == 0 { break }
+            at = d.nodes[at].parent.to_u64()
+        }
+    }
+    if (l.err_flags & ERR_DENIED_TCC) != 0 { d.denied_tcc += 1 }
+    if (l.err_flags & ERR_DENIED_SYSTEM) != 0 { d.denied_system += 1 }
+    if (l.err_flags & ERR_SCAN_ERROR) != 0 { d.scan_errors += 1 }
+    if (l.err_flags & ERR_SKIPPED) != 0 { d.skipped += 1 }
+
+    let sum = l.loose
+    for k in l.kids_at.to_u64()..l.kids_end.to_u64() {
+        let kid = b.kids[k]
+        let at = d.names.len().to_u32()
+        d.names.push_bytes(b.names.view_range(kid.name_at.to_u64(), kid.name_at.to_u64() + kid.name_len.to_u64()))
+        let c = kid.id.to_u64()
+        let need = c + 1
+        if d.nodes.len() < need {
+            d.nodes.reserve(need - d.nodes.len())
+            while d.nodes.len() < need { d.nodes.push(Node {}) }
+        }
+        d.nodes[c] = Node {
+            bytes: kid.bytes
+            parent: l.id
+            next: d.nodes[i].first
+            name_at: at
+            name_len: kid.name_len
+            newest: kid.newest
+            dir: kid.dir
+            seen: true
+        }
+        d.nodes[i].first = kid.id
+        sum += kid.bytes
+    }
+    d.add_bytes(l.id, sum)
+    for k in l.links_at.to_u64()..l.links_end.to_u64() {
+        let link = b.links[k]
+        if d.counted.insert(link.shared) { d.add_bytes(link.id, link.bytes) }
+    }
+    true
+}
+
+priv fn Disk.add_bytes(mut d: Disk, node: u32, bytes: u64) {
+    if bytes == 0 { return }
+    let i = node.to_u64()
+    loop {
+        d.nodes[i].bytes += bytes
+        if i == 0 { break }
+        i = d.nodes[i].parent.to_u64()
+        continue()
+    }
+}
+
+/// Finaliza el árbol tras completar el escaneo: propaga archivos, fechas y flags hacia arriba.
+pub fn Disk.finish(mut d: Disk) {
+    if !d.late.is_empty() && !d.nodes.is_empty() {
+        d.nodes[0].incomplete = true
+    }
+    d.late = []
+    d.counted = std.Set.new()
+    let n = d.nodes.len()
+    for k in 1..n {
+        let i = n - k
+        if !d.nodes[i].seen { continue }
+        let p = d.nodes[i].parent.to_u64()
+        if d.nodes[i].dir {
+            d.nodes[p].files += d.nodes[i].files
+            d.nodes[p].flags = d.nodes[p].flags | d.nodes[i].flags
+        }
+        d.nodes[p].newest = std.num.max(d.nodes[p].newest, d.nodes[i].newest)
+    }
+}
+
+/// Desenlaza un nodo de su padre, marca todo su subárbol como retirado y resta su tamaño
+/// en todos los ancestros. Llamar sobre padre y luego sobre un hijo no resta dos veces.
+pub fn Disk.remove(mut d: Disk, node: u32) -> u64 {
+    let i = node.to_u64()
+    if i >= d.nodes.len() || !d.nodes[i].seen { return 0 }
+    let bytes = d.nodes[i].bytes
+    let files = if d.nodes[i].dir { d.nodes[i].files } else { 1u32 }
+
+    // Desenlazar del padre para que futuras consultas de hijos no lo recorran.
+    if node != 0 {
+        let p = d.nodes[i].parent.to_u64()
+        if d.nodes[p].first == node {
+            d.nodes[p].first = d.nodes[i].next
+        } else {
+            let cur = d.nodes[p].first
+            while cur != NONE {
+                let nxt = d.nodes[cur.to_u64()].next
+                if nxt == node {
+                    d.nodes[cur.to_u64()].next = d.nodes[i].next
+                    break
+                }
+                cur = nxt
+            }
+        }
+    }
+
+    // Marcar el nodo y todos sus descendientes como retirados.
+    let stack: Vec<u32> = [node]
+    while !stack.is_empty() {
+        let cur = try { stack.pop()? } catch { NotFound {} => break }
+        let ci = cur.to_u64()
+        if ci >= d.nodes.len() || !d.nodes[ci].seen { continue }
+        let k = d.nodes[ci].first
+        while k != NONE {
+            stack.push(k)
+            k = d.nodes[k.to_u64()].next
+        }
+        d.nodes[ci].seen = false
+        d.nodes[ci].bytes = 0
+        d.nodes[ci].files = 0
+        d.nodes[ci].first = NONE
+        d.nodes[ci].next = NONE
+    }
+
+    d.files = d.files.saturating_sub(files.to_u64())
+    if node != 0 && bytes > 0 {
+        let at = d.nodes[i].parent.to_u64()
+        loop {
+            d.nodes[at].files = d.nodes[at].files.saturating_sub(files)
+            d.nodes[at].bytes = d.nodes[at].bytes.saturating_sub(bytes)
+            if at == 0 { break }
+            at = d.nodes[at].parent.to_u64()
+            continue()
+        }
+    }
+    bytes
+}
+
+/// Retira un nodo del árbol y traspasa sus bytes a la Papelera (ya que el espacio
+/// sigue ocupado hasta vaciarla y no debe pasar a "No identificado").
+pub fn Disk.move_to_trash(mut d: Disk, node: u32, home: str) -> u64 {
+    let bytes = d.remove(node)
+    if bytes == 0 { return 0 }
+    if home != "" {
+        if d.find_by_usual_path("$home/.Trash") is .Some(trash_node) {
+            d.add_bytes(trash_node, bytes)
+            return bytes
+        }
+    }
+    d.moved_to_trash_bytes += bytes
+    bytes
+}
+
+/// Un archivo pequeño movido no tiene nodo propio: va sumado a los «sueltos» de su carpeta.
+/// Se traspasa a la Papelera como mucho lo que esos sueltos suman, así nunca se cuenta dos veces.
+pub fn Disk.move_loose_to_trash(mut d: Disk, path: str, bytes: u64, home: str) -> u64 {
+    if home != "" && path.starts_with("$home/.Trash/") { return 0 }
+    let .Some(folder) = d.find_by_usual_path(parent_of(path)) else { return 0 }
+    let kids: u64 = 0
+    let k = d.nodes[folder.to_u64()].first
+    while k != NONE {
+        kids += d.nodes[k.to_u64()].bytes
+        k = d.nodes[k.to_u64()].next
+    }
+    let moved = std.num.min(bytes, d.nodes[folder.to_u64()].bytes.saturating_sub(kids))
+    if moved == 0 { return 0 }
+    let at = folder.to_u64()
+    loop {
+        d.nodes[at].bytes = d.nodes[at].bytes.saturating_sub(moved)
+        if at == 0 { break }
+        at = d.nodes[at].parent.to_u64()
+        continue()
+    }
+    if home != "" {
+        if d.find_by_usual_path("$home/.Trash") is .Some(trash) {
+            d.add_bytes(trash, moved)
+            return moved
+        }
+    }
+    d.moved_to_trash_bytes += moved
+    moved
+}
+
+pub fn Disk.name(d: Disk, node: u32) -> str {
+    if node == 0 {
+        return if d.root == "/System/Volumes/Data" || d.root == "/" { "Este Mac" } else { last_segment(d.root) }
+    }
+    let n = d.nodes[node.to_u64()]
+    std.text.from_utf8_lossy(d.names.view_range(n.name_at.to_u64(), n.name_at.to_u64() + n.name_len.to_u64()))
+}
+
+priv fn last_segment(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+pub fn Disk.below(d: Disk, node: u32) -> str {
+    let out = ""
+    let at = node
+    while at != 0 {
+        out = "/${d.name(at)}$out"
+        at = d.nodes[at.to_u64()].parent
+    }
+    out
+}
+
+pub fn Disk.path(d: Disk, node: u32) -> str {
+    if node == 0 { return d.root.clone() }
+    let below = d.below(node)
+    if d.root.ends_with("/") { "${d.root}${below[1..below.len()]}" } else { "${d.root}$below" }
+}
+
+pub fn Disk.usual_path_of(d: Disk, node: u32) -> str {
+    usual_path(d.path(node))
+}
+
+pub fn Disk.bytes(d: Disk, node: u32) -> u64 { d.nodes[node.to_u64()].bytes }
+pub fn Disk.parent(d: Disk, node: u32) -> u32 { d.nodes[node.to_u64()].parent }
+pub fn Disk.is_dir(d: Disk, node: u32) -> bool { d.nodes[node.to_u64()].dir }
+pub fn Disk.flags(d: Disk, node: u32) -> u8 { d.nodes[node.to_u64()].flags }
+
+/// Devuelve los hijos directos de `folder` ordenados de mayor a menor tamaño.
+pub fn Disk.children_sorted(d: Disk, folder: u32) -> Vec<u32> {
+    let kids: Vec<u32> = []
+    if folder.to_u64() >= d.nodes.len() || !d.nodes[folder.to_u64()].seen { return kids }
+    let cur = d.nodes[folder.to_u64()].first
+    while cur != NONE {
+        if d.nodes[cur.to_u64()].seen && d.nodes[cur.to_u64()].bytes > 0 { kids.push(cur) }
+        cur = d.nodes[cur.to_u64()].next
+    }
+    let nodes: view Vec<Node> = d.nodes
+    kids.sort_by { (a: u32, b: u32) -> Ordering => nodes[b.to_u64()].bytes.cmp(nodes[a.to_u64()].bytes) }
+    kids
+}
+
+/// Busca un nodo por su ruta usual (p. ej. `/Users/ana/Library/Caches`).
+pub fn Disk.find_by_usual_path(d: Disk, target: str) -> Option<u32> {
+    let root_usual = usual_path(d.root)
+    if target == root_usual { return .Some(0) }
+    let rel = if root_usual == "/" {
+        if target.starts_with("/") { target[1..target.len()].clone() } else { return .None }
+    } else if target.starts_with("$root_usual/") {
+        target[root_usual.len() + 1..target.len()].clone()
+    } else {
+        return .None
+    }
+    let cur: u32 = 0
+    for seg in rel.split("/") {
+        if seg == "" { continue }
+        let found: u32 = NONE
+        let k = d.nodes[cur.to_u64()].first
+        while k != NONE {
+            if d.nodes[k.to_u64()].seen && d.name(k) == seg { found = k; break }
+            k = d.nodes[k.to_u64()].next
+        }
+        if found == NONE { return .None }
+        cur = found
+    }
+    .Some(cur)
+}
+
+/// Filtra por tipo ANTES de aplicar el límite para que ninguna categoría quede vacía artificialmente.
+pub fn Disk.large_files_filtered(d: Disk, min_bytes: u64, limit: u64, filter: LargeFileFilter) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 1..d.nodes.len() {
+        let n = d.nodes[i]
+        if n.seen && !n.dir && n.bytes >= min_bytes {
+            let id = i.to_u32()
+            if file_matches_filter(d.name(id), filter) {
+                out.push(id)
+            }
+        }
+    }
+    let nodes: view Vec<Node> = d.nodes
+    out.sort_by { (a: u32, b: u32) -> Ordering => nodes[b.to_u64()].bytes.cmp(nodes[a.to_u64()].bytes) }
+    if out.len() > limit { out.slice(0, limit) } else { out }
+}

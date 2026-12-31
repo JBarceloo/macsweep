@@ -1,0 +1,271 @@
+/// Puente nativo hacia macOS (AppKit, Foundation, Security y atributos de volumen APFS).
+namespace macsweep
+
+@repr(C) @derive(Copy, Eq)
+pub struct VolumeStats {
+    pub container_total: u64 = 0
+    pub container_free: u64 = 0
+    pub data_used: u64 = 0
+    pub important_avail: u64 = 0
+    pub purgeable: u64 = 0
+    pub valid: u32 = 0
+    pub reserved: u32 = 0
+}
+
+pub fn VolumeStats.is_valid(v: VolumeStats) -> bool {
+    v.valid != 0 && v.container_total > 0
+}
+
+pub fn VolumeStats.container_used(v: VolumeStats) -> u64 {
+    v.container_total.saturating_sub(v.container_free)
+}
+
+/// Espacio ocupado por macOS sellado, Preboot, Recovery y otros volúmenes del mismo contenedor APFS.
+pub fn VolumeStats.system_volumes_used(v: VolumeStats) -> u64 {
+    let used = v.container_used()
+    if v.data_used == 0 || v.data_used >= used { 0 } else { used - v.data_used }
+}
+
+@derive(Eq)
+pub enum TrashOutcome {
+    Moved(str)
+    PermissionDenied(str)
+    AutomationDenied(str)
+    TimedOut(str)
+    Cancelled
+    Failed(str)
+}
+
+pub shareable extern service MacOs {
+    priv fn disable_dataless_materialization() -> i32 = "macsweep_disable_dataless_materialization"
+    priv fn is_dark_mode() -> i32 = "macsweep_is_dark_mode"
+    priv fn has_full_disk_access() -> i32 = "macsweep_has_full_disk_access"
+    priv fn open_fda_settings() -> i32 = "macsweep_open_fda_settings"
+    priv fn volume_stats(mut out: VolumeStats) -> i32 = "macsweep_volume_stats"
+    priv fn trash_path(
+        path: [u8],
+        mut dest_out: [u8],
+        mut dest_len: u64,
+        mut err_out: [u8],
+        mut err_len: u64,
+    ) -> i32 = "macsweep_trash_path"
+    priv fn trash_via_finder(
+        path: [u8],
+        mut dest_out: [u8],
+        mut dest_len: u64,
+        mut err_out: [u8],
+        mut err_len: u64,
+    ) -> i32 = "macsweep_trash_via_finder"
+    priv fn reveal_path(path: [u8]) -> i32 = "macsweep_reveal_path"
+    priv fn open_trash() -> i32 = "macsweep_open_trash"
+    priv fn append_log_line(path: [u8], line: [u8]) -> i32 = "macsweep_append_log_line"
+    priv fn running_bundle_ids(mut out: [u8], mut out_len: u64) -> i32 = "macsweep_running_bundle_ids"
+    priv fn inspect_app_bundle(path: [u8], mut out: [u8], mut out_len: u64) -> i32 = "macsweep_inspect_app_bundle"
+    priv fn read_launch_agent(path: [u8], mut out: [u8], mut out_len: u64) -> i32 = "macsweep_read_launch_agent"
+    priv fn terminate_app(bundle_id: [u8], app_path: [u8], timeout_ms: u32) -> i32 = "macsweep_terminate_app"
+    priv fn bootout_launch_agent(label: [u8]) -> i32 = "macsweep_bootout_launch_agent"
+    priv fn write_png(path: [u8], pixels: [u8], width: u32, height: u32) -> i32 = "macsweep_write_png"
+    priv fn bundle_identity(path: [u8], mut out: [u8], mut out_len: u64) -> i32 = "macsweep_bundle_identity"
+    priv fn format_date(seconds: u64, mut out: [u8], mut out_len: u64) -> i32 = "macsweep_format_date"
+}
+
+/// Lo mínimo de un paquete, barato de leer.
+pub struct BundleIdentity {
+    pub path: str
+    pub id: str
+    pub name: str
+    pub real_path: str
+}
+
+pub fn bundle_identity(path: str) -> Option<BundleIdentity> needs { MacOs } {
+    let buf = std.bytes.Bytes.zeroed(8192)
+    let len: u64 = 0
+    let code = {
+        let p: [u8] = std.bytes.of_str(path).view_of()
+        let into: [u8] = buf.slice_mut(0, 8192)
+        MacOs.bundle_identity(p, mut into, mut len)
+    }
+    if code != 0 { return .None }
+    let out = BundleIdentity { path: path.clone(), id: "", name: "", real_path: path.clone() }
+    for line in std.text.from_utf8_lossy(buf.view_range(0, std.num.min(len, 8192))).lines() {
+        if line.starts_with("id=") { out.id = line[3..line.len()].clone() }
+        else if line.starts_with("name=") { out.name = line[5..line.len()].clone() }
+        else if line.starts_with("real=") { out.real_path = line[5..line.len()].clone() }
+    }
+    if out.id == "" { .None } else { .Some(move out) }
+}
+
+pub fn format_date(seconds: u64) -> str needs { MacOs } {
+    let buf = std.bytes.Bytes.zeroed(128)
+    let len: u64 = 0
+    let _ = {
+        let into: [u8] = buf.slice_mut(0, 128)
+        MacOs.format_date(seconds, mut into, mut len)
+    }
+    std.text.from_utf8_lossy(buf.view_range(0, std.num.min(len, 128)))
+}
+
+pub fn disable_dataless_materialization() needs { MacOs } {
+    let _ = MacOs.disable_dataless_materialization()
+}
+
+pub fn system_theme() -> ui.tokens.Theme needs { MacOs } {
+    if MacOs.is_dark_mode() != 0 { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+}
+
+pub fn has_full_disk_access() -> bool needs { MacOs } {
+    MacOs.has_full_disk_access() != 0
+}
+
+pub fn open_full_disk_access_settings() -> bool needs { MacOs } {
+    MacOs.open_fda_settings() == 0
+}
+
+pub fn read_volume_stats() -> VolumeStats needs { MacOs } {
+    let stats = VolumeStats {}
+    let _ = MacOs.volume_stats(mut stats)
+    stats
+}
+
+pub fn trash_item_native(path: str) -> TrashOutcome needs { MacOs } {
+    let dest = std.bytes.Bytes.zeroed(4096)
+    let err = std.bytes.Bytes.zeroed(2048)
+    let dest_len: u64 = 0
+    let err_len: u64 = 0
+    let code = {
+        let p: [u8] = std.bytes.of_str(path).view_of()
+        let d: [u8] = dest.slice_mut(0, 4096)
+        let e: [u8] = err.slice_mut(0, 2048)
+        MacOs.trash_path(p, mut d, mut dest_len, mut e, mut err_len)
+    }
+    if code == 0 {
+        let moved_to = std.text.from_utf8_lossy(dest.view_range(0, std.num.min(dest_len, 4096)))
+        return .Moved(moved_to)
+    }
+    let msg = std.text.from_utf8_lossy(err.view_range(0, std.num.min(err_len, 2048)))
+    if code == 1 { .PermissionDenied(msg) } else { .Failed(msg) }
+}
+
+pub fn trash_item_via_finder(path: str) -> TrashOutcome needs { MacOs } {
+    let dest = std.bytes.Bytes.zeroed(4096)
+    let err = std.bytes.Bytes.zeroed(2048)
+    let dest_len: u64 = 0
+    let err_len: u64 = 0
+    let code = {
+        let p: [u8] = std.bytes.of_str(path).view_of()
+        let d: [u8] = dest.slice_mut(0, 4096)
+        let e: [u8] = err.slice_mut(0, 2048)
+        MacOs.trash_via_finder(p, mut d, mut dest_len, mut e, mut err_len)
+    }
+    if code == 0 {
+        // Si Finder devolvió la ruta real en .Trash, la guardamos; si no, cadena vacía (nunca un texto inventado, A3).
+        let real_dest = if dest_len > 0 {
+            std.text.from_utf8_lossy(dest.view_range(0, std.num.min(dest_len, 4096)))
+        } else {
+            ""
+        }
+        return .Moved(real_dest)
+    }
+    if code == 1 { return .Cancelled }
+    let msg = std.text.from_utf8_lossy(err.view_range(0, std.num.min(err_len, 2048)))
+    if code == 2 { return .AutomationDenied(msg) }
+    if code == 3 { return .TimedOut(msg) }
+    .Failed(msg)
+}
+
+pub fn reveal_in_finder(path: str) -> bool needs { MacOs } {
+    let p: [u8] = std.bytes.of_str(path).view_of()
+    MacOs.reveal_path(p) == 0
+}
+
+pub fn open_trash_in_finder() -> bool needs { MacOs } {
+    MacOs.open_trash() == 0
+}
+
+pub fn append_log_line_native(path: str, line: str) -> bool needs { MacOs } {
+    let p: [u8] = std.bytes.of_str(path).view_of()
+    let l: [u8] = std.bytes.of_str(line).view_of()
+    MacOs.append_log_line(p, l) == 0
+}
+
+pub struct RunningAppsInfo {
+    pub bundle_ids: std.Set<str> = std.Set.new()
+    pub paths: Vec<str> = []
+    pub truncated: bool = false
+}
+
+pub fn running_apps_info() -> RunningAppsInfo needs { MacOs } {
+    let buf = std.bytes.Bytes.zeroed(262144)
+    let len: u64 = 0
+    let code = {
+        let into: [u8] = buf.slice_mut(0, 262144)
+        MacOs.running_bundle_ids(mut into, mut len)
+    }
+    let text = std.text.from_utf8_lossy(buf.view_range(0, std.num.min(len, 262144)))
+    let info = RunningAppsInfo { truncated: code != 0 }
+    for line in text.lines() {
+        if line.starts_with("id=") {
+            let t = std.text.ascii_lower_str(line[3..line.len()].trim())
+            if t != "" { let _ = info.bundle_ids.insert(t) }
+        } else if line.starts_with("path=") {
+            let p = line[5..line.len()].trim()
+            if p != "" { info.paths.push(p) }
+        }
+    }
+    info
+}
+
+pub fn running_app_bundle_ids() -> std.Set<str> needs { MacOs } {
+    running_apps_info().bundle_ids
+}
+
+/// Devuelve `(texto, truncado)`; `.None` si no se pudo inspeccionar.
+pub fn inspect_app_bundle_raw(path: str) -> Option<(str, bool)> needs { MacOs } {
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let len: u64 = 0
+    let code = {
+        let p: [u8] = std.bytes.of_str(path).view_of()
+        let into: [u8] = buf.slice_mut(0, 65536)
+        MacOs.inspect_app_bundle(p, mut into, mut len)
+    }
+    if (code != 0 && code != 3) || len == 0 { return .None }
+    .Some((std.text.from_utf8_lossy(buf.view_range(0, std.num.min(len, 65536))), code == 3))
+}
+
+/// `.None` si el plist es ilegible o no cabe entero (nunca se usa un contenido truncado).
+pub fn read_launch_agent_raw(path: str) -> Option<str> needs { MacOs } {
+    let buf = std.bytes.Bytes.zeroed(32768)
+    let len: u64 = 0
+    let code = {
+        let p: [u8] = std.bytes.of_str(path).view_of()
+        let into: [u8] = buf.slice_mut(0, 32768)
+        MacOs.read_launch_agent(p, mut into, mut len)
+    }
+    if code != 0 || len == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(buf.view_range(0, std.num.min(len, 32768))))
+}
+
+pub fn terminate_app_gracefully(bundle_id: str, app_path: str, timeout_ms: u32) -> bool needs { MacOs } {
+    let b: [u8] = std.bytes.of_str(bundle_id).view_of()
+    let p: [u8] = std.bytes.of_str(app_path).view_of()
+    MacOs.terminate_app(b, p, timeout_ms) == 0
+}
+
+pub fn bootout_launch_agent(label: str) -> bool needs { MacOs } {
+    let l: [u8] = std.bytes.of_str(label).view_of()
+    MacOs.bootout_launch_agent(l) == 0
+}
+
+/// Etiqueta declarada dentro del plist de un agente; "" si no se puede leer.
+pub fn launch_agent_label(path: str) -> str needs { MacOs } {
+    let raw = read_launch_agent_raw(path) ?? ""
+    for line in raw.lines() {
+        if line.starts_with("label=") { return line[6..line.len()].clone() }
+    }
+    ""
+}
+
+pub fn write_png(path: str, pixels: [u8], width: u32, height: u32) -> bool needs { MacOs } {
+    let p: [u8] = std.bytes.of_str(path).view_of()
+    MacOs.write_png(p, pixels, width, height) == 0
+}

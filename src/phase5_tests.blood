@@ -1,0 +1,249 @@
+/// Pruebas de Fase 5: ayudantes incrustados, segunda copia instalada, contabilidad de archivos
+/// pequeños, historial, nombres humanos y teclado en los diálogos de confirmación.
+namespace macsweep
+
+priv fn add_p5(mut d: Disk, parent: u32, name: str, dir: bool, bytes: u64) -> u32 {
+    let id = d.nodes.len().to_u32()
+    let name_at = d.names.len().to_u32()
+    d.names.push_str(name)
+    d.nodes.push(Node { parent, next: d.nodes[parent.to_u64()].first, name_at, name_len: name.len().to_u16(), dir, seen: true, newest: 1_700_000_000 })
+    d.nodes[parent.to_u64()].first = id
+    let at = id.to_u64()
+    loop {
+        d.nodes[at].bytes += bytes
+        if at == 0 { break }
+        at = d.nodes[at].parent.to_u64()
+        continue()
+    }
+    id
+}
+
+priv fn running(ids: Vec<str>, paths: Vec<str>) -> RunningAppsInfo {
+    let info = RunningAppsInfo {}
+    for i in ids { info.bundle_ids.insert(i.clone()) }
+    for p in paths { info.paths.push(p.clone()) }
+    info
+}
+
+priv fn nota() -> InstalledApp {
+    InstalledApp { name: "Nota", bundle_id: "zz.example.nota", version: "1", path: "/Applications/Nota.app" }
+}
+
+test "un ayudante incrustado lanzado por su agente no hace parecer abierta la app" {
+    let app = nota()
+    let helper = "/Applications/Nota.app/Contents/Library/LoginItems/Ayuda.app"
+    let agents: Vec<AgentProcess> = [AgentProcess { program: "$helper/Contents/MacOS/Ayuda", helper_id: "zz.example.nota.ayuda" }]
+    assert nested_helper_root(app, "$helper/Contents/MacOS/Ayuda") == .Some(helper.clone())
+    assert nested_helper_root(app, "/Applications/Nota.app/Contents/MacOS/Nota") is .None
+
+    let only_helper = running(["zz.example.nota.ayuda"], [helper.clone()])
+    assert !running_blocks(app, only_helper, agents)
+    // Con la app principal abierta, o con la lista recortada, sigue bloqueada.
+    assert running_blocks(app, running(["zz.example.nota", "zz.example.nota.ayuda"], [app.path.clone(), helper.clone()]), agents)
+    assert running_blocks(app, running([], ["$helper/Contents/MacOS/otra-cosa"]), agents)
+    let cut = running([], [])
+    cut.truncated = true
+    assert running_blocks(app, cut, agents)
+    // Sin agente marcado que lo descargue, el ayudante sí cuenta como abierto.
+    assert running_blocks(app, only_helper, [])
+}
+
+test "un ayudante con el mismo identificador que la app no oculta la app abierta" {
+    let app = nota()
+    let helper = "/Applications/Nota.app/Contents/Helpers/Ayuda.app"
+    let agents: Vec<AgentProcess> = [AgentProcess { program: "$helper/Contents/MacOS/Ayuda", helper_id: "zz.example.nota" }]
+    assert running_blocks(app, running(["zz.example.nota"], [helper.clone()]), agents)
+}
+
+test "una segunda copia instalada despues de cargar la lista se detecta" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f5copy")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        make_bundle("$t/Applications/Nota.app", "zz.example.nota", [])?
+        let app = InstalledApp { name: "Nota", bundle_id: "zz.example.nota", version: "1", path: "$t/Applications/Nota.app" }
+        let dirs: Vec<str> = ["$t/Applications", "$t/home/Applications"]
+        assert check_other_copy(app, dirs) == .Alone
+        // Un enlace a la misma app no es otra copia.
+        std.sys.Fs.make_dir_all("$t/home/Applications")?
+        run_tool("/bin/ln", ["-s", "$t/Applications/Nota.app", "$t/home/Applications/Enlace.app"])?
+        assert check_other_copy(app, dirs) == .Alone
+        make_bundle("$t/home/Applications/Nota vieja.app", "zz.example.nota", [])?
+        assert check_other_copy(app, dirs) == .Copied
+    }
+}
+
+test "un archivo pequeno movido pasa a la Papelera una sola vez" {
+    let home = "/Users/ana"
+    let d = Disk.new("/System/Volumes/Data", 1_700_000_000)
+    let users = add_p5(mut d, 0, "Users", true, 0)
+    let ana = add_p5(mut d, users, "ana", true, 0)
+    let trash = add_p5(mut d, ana, ".Trash", true, 100)
+    let lib = add_p5(mut d, ana, "Library", true, 0)
+    let prefs = add_p5(mut d, lib, "Preferences", true, 0)
+    let _ = add_p5(mut d, prefs, "grande", true, 1_000)
+    // 50 bytes sueltos en la carpeta, sin nodo propio.
+    let at = prefs.to_u64()
+    for n in [at, lib.to_u64(), ana.to_u64(), users.to_u64(), 0] { d.nodes[n].bytes += 50 }
+    let total = d.bytes(0)
+
+    assert d.move_loose_to_trash("$home/Library/Preferences/a.plist", 40, home) == 40
+    assert d.bytes(trash) == 140
+    assert d.bytes(prefs) == 1_010
+    assert d.bytes(0) == total
+    // Nunca más de lo que suman los sueltos, ni lo que ya estaba en la Papelera.
+    assert d.move_loose_to_trash("$home/Library/Preferences/b.plist", 40, home) == 10
+    assert d.move_loose_to_trash("$home/Library/Preferences/c.plist", 40, home) == 0
+    assert d.move_loose_to_trash("$home/.Trash/a.plist", 40, home) == 0
+    assert d.move_loose_to_trash("/no/existe/a", 40, home) == 0
+    assert d.bytes(trash) == 150
+    assert d.bytes(0) == total
+    let b = compute_breakdown_with_running(d, home, std.Set.new())
+    assert b.sum_categories() == total
+    assert b.totals[DiskCategory.Trash.ix()] == 150
+}
+
+test "el historial se lee del mas reciente al mas antiguo y salta las lineas rotas" {
+    let first = format_log_jsonl(TrashLogEntry { timestamp_sec: 10, source_path: "/a/\"uno\"", trash_path: "/t/uno", bytes: 5, group: "Segura" })
+    let second = format_log_jsonl(TrashLogEntry { timestamp_sec: 20, source_path: "/a/dos\nlineas", trash_path: "", bytes: 7, group: "Segura" })
+    let text = "$first\nesto no es json\n{\"ts\":15}\n{\"ts\":16,\"bytes\":1,\"group\":\"g\",\"source\":\"\",\"trash\":\"\"}\n$second{\"ts\":30,\"by"
+    let items = parse_history(text)
+    assert items.len() == 2
+    assert items[0].ts == 20
+    assert items[0].source_path == "/a/dos\nlineas"
+    assert items[0].trash_path == ""
+    assert items[1].source_path == "/a/\"uno\""
+    assert items[1].bytes == 5
+    assert parse_history("").is_empty()
+}
+
+test "el estado en la Papelera distingue presente, ausente y desconocido" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-f5hist")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        std.sys.write_text("$t/sigue", "x")?
+        assert history_state("$t/sigue") == .InTrash
+        assert history_state("$t/no-esta") == .Gone
+        assert history_state("") == .Unknown
+        match load_history(t) {
+            .Some(items) => assert items.is_empty()
+            .None => assert false
+        }
+        std.sys.Fs.make_dir_all("$t/Library/Application Support/MacSweep")?
+        std.sys.write_text(history_log_path(t), "{\"ts\":1700000000,\"bytes\":3,\"group\":\"g\",\"source\":\"/x/y\",\"trash\":\"$t/sigue\"}\nrota\n")?
+        let .Some(items) = load_history(t) else { assert false; return }
+        assert items.len() == 1
+        assert items[0].state == .InTrash
+        assert items[0].when != ""
+    }
+}
+
+priv fn title_of(path: str, name: str, names: std.Map<str, str>) -> str {
+    let (title, _) = folder_display(path, name, "/Users/ana", names)
+    title
+}
+
+test "las carpetas conocidas tienen nombre humano y las demas conservan el suyo" {
+    let home = "/Users/ana"
+    let names: std.Map<str, str> = std.Map.new()
+    names.insert("org.example.fotolab", "Fotolab")
+    assert title_of("/Users", "Users", names) == "Usuarios"
+    assert title_of(home, "ana", names) == "Inicio"
+    assert title_of("/Applications", "Applications", names) == "Aplicaciones"
+    assert title_of("/private", "private", names) == "Archivos del sistema"
+    assert title_of("$home/Downloads", "Downloads", names) == "Descargas"
+    assert title_of("$home/Library/Caches", "Caches", names) == "Cachés"
+    assert title_of("$home/Library/Caches/org.example.fotolab", "org.example.fotolab", names) == "Fotolab"
+    assert title_of("$home/Proyectos/Caches", "Caches", names) == "Caches"
+    assert title_of("/Users/luis", "luis", names) == "luis"
+}
+
+test "los restos de una app se titulan por lo que son, sin identificadores" {
+    let home = "/Users/ana/Library"
+    let titles = item_titles([
+        "$home/Caches/org.example.nota"
+        "$home/Preferences/org.example.nota.plist"
+        "$home/Caches/org.example.nota.helper"
+        "$home/LaunchAgents/org.example.nota.plist"
+        "/Applications/Nota.app"
+    ])
+    assert titles[0] == "Caché 1"
+    assert titles[1] == "Preferencias"
+    assert titles[2] == "Caché 2"
+    assert titles[3] == "Arranque automático"
+    assert titles[4] == "Aplicación"
+
+    assert plain_reason("Coincide con el identificador de la app (org.example.nota)") == "Coincide con el identificador de la app"
+    assert plain_reason("Ejecuta algo fuera de la app: /usr/local/bin/x — revísalo") == "Ejecuta algo fuera de la app — revísalo"
+    assert plain_reason("Puede guardar tus sesiones (o datos de webs)") == "Puede guardar tus sesiones (o datos de webs)"
+
+    let names: std.Map<str, str> = std.Map.new()
+    names.insert("org.example.nota", "Nota")
+    assert cache_title("x", "$home/Caches/org.example.nota", names) == "Caché de Nota"
+    assert cache_title("x", "$home/Caches/org.example.nota.ShipIt", names) == "Actualizaciones de Nota"
+    assert cache_title("Caché de Spotify", "$home/Caches/com.spotify.client", names) == "Caché de Spotify"
+    assert moved_name("/Applications/Nota.app", names) == "Aplicación «Nota»"
+    assert moved_name("$home/Preferences/org.example.nota.plist", names) == "Preferencias de Nota"
+    assert moved_name("/Users/ana/Downloads/x.dmg", names) == "Descarga: x.dmg"
+    assert count_items(1) == "1 elemento"
+    assert count_items(3) == "3 elementos"
+}
+
+priv fn draw_state(s: AppState, mut v: ui.View<Msg>) {
+    draw_window(.Main, s, mut v)
+}
+
+priv fn on_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.handle_msg(msg)
+    cmds
+}
+
+priv fn fixture(name: str) -> AppState {
+    let all = scenes(.Light)
+    while !all.is_empty() {
+        let (n, st) = try { all.pop()? } catch { std.NotFound {} => break }
+        if n == name { return move st }
+    }
+    assert false
+    AppState.new("/Users/ana", .Light, false, VolumeStats { container_total: 1, container_free: 1, data_used: 0, purgeable: 0, valid: 1 }, 1)
+}
+
+/// Pulsa las teclas dadas sobre el diálogo y devuelve cómo quedó el estado.
+priv fn after_keys(name: str, keys: Vec<ui.Input>) -> AppState needs { ui.WindowHost, MacOs } {
+    let st = fixture(name)
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(4096, 1120.0, 740.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Light)
+    let _ = w.step_with(st, mut sh, text, draw_state)
+    for k in keys {
+        w.input_with(mut st, k.clone(), draw_state, on_state)
+        let _ = w.step_with(st, mut sh, text, draw_state)
+    }
+    move st
+}
+
+test "en los dialogos Return nunca mueve nada por defecto y Escape cancela" {
+    provide { ui.WindowHost, MacOs } {
+        for name in ["confirmar-todo", "limpieza-confirmar"] {
+            let enter = after_keys(name, [.Key { key: .Enter }])
+            assert enter.trash_ui is .ConfirmingUninstall { .. } || enter.trash_ui is .Confirming { .. }
+            let first = after_keys(name, [.Key { key: .Tab }, .Key { key: .Enter }])
+            assert !(first.trash_ui is .Moving)
+            assert first.pending_jobs.len() == enter.pending_jobs.len()
+            let escape = after_keys(name, [.Key { key: .Escape }])
+            assert escape.trash_ui is .Idle
+            // El botón destructivo sí se alcanza con el teclado, pero solo tabulando hasta él.
+            let reached = false
+            let keys: Vec<ui.Input> = []
+            for _ in 0..4 {
+                keys.push(.Key { key: .Tab })
+                let tried = keys.clone()
+                tried.push(.Key { key: .Enter })
+                if after_keys(name, tried).trash_ui is .Moving { reached = true }
+            }
+            assert reached
+        }
+    }
+}

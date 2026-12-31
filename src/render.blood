@@ -1,0 +1,376 @@
+/// `--render <dir>`: dibuja cada pantalla sin ventana y la guarda como PNG para revisarla.
+/// Usa solo datos de ejemplo inventados; no ejecuta ningún trabajo ni toca nada del Mac.
+namespace macsweep
+
+priv const GB: u64 = 1_000_000_000
+priv const MB: u64 = 1_000_000
+priv const HOME: str = "/Users/ana"
+
+priv fn add(mut d: Disk, parent: u32, name: str, dir: bool, bytes: u64) -> u32 {
+    let id = d.nodes.len().to_u32()
+    let name_at = d.names.len().to_u32()
+    d.names.push_str(name)
+    d.nodes.push(Node { parent, next: d.nodes[parent.to_u64()].first, name_at, name_len: name.len().to_u16(), dir, seen: true, newest: 1_700_000_000 })
+    d.nodes[parent.to_u64()].first = id
+    if bytes > 0 {
+        let at = id.to_u64()
+        loop {
+            d.nodes[at].bytes += bytes
+            if at == 0 { break }
+            at = d.nodes[at].parent.to_u64()
+            continue()
+        }
+    }
+    id
+}
+
+/// Un Mac de ejemplo coherente: las carpetas suman casi todo lo usado y cada app de la lista
+/// tiene en el árbol exactamente lo que enseña el desinstalador.
+priv fn sample_disk() -> Disk {
+    let d = Disk.new("/System/Volumes/Data", 1_700_000_000)
+    let apps = add(mut d, 0, "Applications", true, 0)
+    let _ = add(mut d, apps, "Fotolab.app", true, 6 * GB)
+    let _ = add(mut d, apps, "Cuaderno de notas.app", true, 420 * MB)
+    let _ = add(mut d, apps, "Escudo VPN.app", true, 310 * MB)
+    let _ = add(mut d, apps, "Contenedores Pro.app", true, 2 * GB)
+    let _ = add(mut d, apps, "Estudio de vídeo.app", true, 9 * GB)
+    let users = add(mut d, 0, "Users", true, 0)
+    let _ = add(mut d, users, "Shared", true, 3 * GB)
+    let ana = add(mut d, users, "ana", true, 0)
+    let movies = add(mut d, ana, "Movies", true, 0)
+    let _ = add(mut d, movies, "vacaciones en la playa.mov", false, 14 * GB)
+    let _ = add(mut d, movies, "cumpleaños.mp4", false, 3 * GB)
+    let _ = add(mut d, movies, "Proyectos de vídeo", true, 12 * GB)
+    let pictures = add(mut d, ana, "Pictures", true, 0)
+    let _ = add(mut d, pictures, "Fototeca.photoslibrary", true, 46 * GB)
+    let _ = add(mut d, ana, "Music", true, 7 * GB)
+    let docs = add(mut d, ana, "Documents", true, 0)
+    let _ = add(mut d, docs, "Proyectos", true, 18 * GB)
+    let downloads = add(mut d, ana, "Downloads", true, 0)
+    let _ = add(mut d, downloads, "Fotolab-4.2.dmg", false, 2 * GB)
+    let _ = add(mut d, downloads, "copia-de-seguridad.zip", false, 800 * MB)
+    let lib = add(mut d, ana, "Library", true, 0)
+    let caches = add(mut d, lib, "Caches", true, 0)
+    let _ = add(mut d, caches, "com.spotify.client", true, 3 * GB)
+    let _ = add(mut d, caches, "org.example.fotolab", true, 1 * GB)
+    let _ = add(mut d, caches, "org.example.cuaderno", true, 240 * MB)
+    let _ = add(mut d, caches, "Google", true, 2 * GB)
+    let support = add(mut d, lib, "Application Support", true, 0)
+    let _ = add(mut d, support, "Fotolab", true, 14 * GB)
+    let _ = add(mut d, support, "Cuaderno de notas", true, 310 * MB)
+    let mobile = add(mut d, support, "MobileSync", true, 0)
+    let _ = add(mut d, mobile, "Backup", true, 17 * GB)
+    let containers = add(mut d, lib, "Containers", true, 0)
+    let _ = add(mut d, containers, "com.docker.docker", true, 28 * GB)
+    let _ = add(mut d, containers, "org.example.cuaderno", true, 2 * GB)
+    let webkit = add(mut d, lib, "WebKit", true, 0)
+    let _ = add(mut d, webkit, "org.example.cuaderno", true, 95 * MB)
+    let _ = add(mut d, lib, "Messages", true, 8 * GB)
+    let logs = add(mut d, lib, "Logs", true, 0)
+    let _ = add(mut d, logs, "Fotolab", true, 180 * MB)
+    let _ = add(mut d, ana, "Developer", true, 16 * GB)
+    let trash = add(mut d, ana, ".Trash", true, 0)
+    let _ = add(mut d, trash, "antiguo.iso", false, 4 * GB)
+    let syslib = add(mut d, 0, "Library", true, 0)
+    let _ = add(mut d, syslib, "Application Support", true, 6 * GB)
+    let _ = add(mut d, syslib, "Developer", true, 5 * GB)
+    let private = add(mut d, 0, "private", true, 0)
+    let _ = add(mut d, private, "var", true, 14 * GB)
+    let opt = add(mut d, 0, "opt", true, 0)
+    let _ = add(mut d, opt, "homebrew", true, 4 * GB)
+    d.files = 812_345
+    d
+}
+
+priv fn sample_names() -> std.Map<str, str> {
+    let out: std.Map<str, str> = std.Map.new()
+    for (id, name) in [("org.example.cuaderno", "Cuaderno de notas"), ("org.example.fotolab", "Fotolab"), ("com.docker.docker", "Contenedores Pro"), ("org.example.vpn", "Escudo VPN")] {
+        out.insert(id.clone(), name.clone())
+    }
+    out
+}
+
+priv fn leftover(path: str, role: AppItemRole, bytes: u64, reason: str, selected: bool) -> AppRelatedFile {
+    AppRelatedFile { path: path.clone(), is_dir: true, bytes: .Some(bytes), role, confidence: .BundleIdExact, reason: reason.clone(), selected }
+}
+
+priv fn sample_apps() -> Vec<InstalledApp> {
+    let lib = "$HOME/Library"
+    let exact = "Coincide exactamente con el identificador de la app"
+    let notes = InstalledApp { name: "Cuaderno de notas", bundle_id: "org.example.cuaderno", version: "4.2", path: "/Applications/Cuaderno de notas.app", app_bytes: .Some(420 * MB), is_running: false, is_root_owned: true }
+    notes.related = [
+        AppRelatedFile { path: "$lib/LaunchAgents/org.example.cuaderno.sync.plist", is_dir: false, bytes: .Some(4096), role: .LaunchAgent, confidence: .BundleIdPrefix, reason: "Agente de arranque que ejecuta esta app (org.example.cuaderno.sync)", selected: true, launch_label: "org.example.cuaderno.sync" }
+        leftover("$lib/Caches/org.example.cuaderno", .Cache, 240 * MB, exact, true)
+        leftover("$lib/WebKit/org.example.cuaderno", .Cache, 95 * MB, exact, true)
+        leftover("$lib/Containers/org.example.cuaderno", .SettingsAndData, 2 * GB, exact, true)
+        leftover("$lib/Preferences/org.example.cuaderno.plist", .SettingsAndData, 20_000, exact, true)
+        leftover("$lib/Application Support/Cuaderno de notas", .SettingsAndData, 310 * MB, "Coincide solo por nombre — revísalo antes de marcar", false)
+        AppRelatedFile { path: "/Library/PrivilegedHelperTools/org.example.cuaderno.helper", is_dir: false, bytes: .Some(2 * MB), role: .LaunchAgent, confidence: .BundleIdPrefix, reason: "Está en la carpeta del sistema (requiere administrador).", needs_admin: true }
+    ]
+    let vpn = InstalledApp { name: "Escudo VPN", bundle_id: "org.example.vpn", version: "7.1", path: "/Applications/Escudo VPN.app", app_bytes: .Some(310 * MB), has_system_extension: true, needs_official_uninstaller: true, official_uninstaller_path: "/Applications/Desinstalar Escudo VPN.app" }
+    let photo = InstalledApp { name: "Fotolab", bundle_id: "org.example.fotolab", version: "12.0", path: "/Applications/Fotolab.app", app_bytes: .Some(6 * GB), is_running: true }
+    photo.related = [leftover("$lib/Caches/org.example.fotolab", .Cache, 1 * GB, exact, true)]
+    let docker = InstalledApp { name: "Contenedores Pro", bundle_id: "com.docker.docker", version: "4.30", path: "/Applications/Contenedores Pro.app", app_bytes: .Some(2 * GB) }
+    docker.related = [leftover("$lib/Containers/com.docker.docker", .SettingsAndData, 28 * GB, exact, true)]
+    let apps = [notes, vpn, photo, docker]
+    sort_apps(mut apps)
+    apps
+}
+
+priv fn base_state(theme: ui.tokens.Theme) -> AppState {
+    let volume = VolumeStats { container_total: 500 * GB, container_free: 180 * GB, data_used: 270 * GB, purgeable: 12 * GB, valid: 1 }
+    let st = AppState.new(HOME, theme, false, volume, 3)
+    st.permission = .FullAccess
+    st.has_fda = true
+    st.build = AppBuild { path: "/Applications/MacSweep.app", version: "0.1.0" }
+    st.disk = sample_disk()
+    st.scan_done = true
+    st.scan_ms = 4200
+    st.account.scanned_total = st.disk.bytes(0)
+    st.app_names = sample_names()
+    st.recompute_breakdown()
+    st
+}
+
+priv fn uninstaller_state(theme: ui.tokens.Theme, app: str) -> AppState {
+    let st = base_state(theme)
+    st.section = .Uninstaller
+    st.installed_apps = sample_apps()
+    st.selected_app_path = "/Applications/$app.app"
+    st
+}
+
+/// El mismo reparto que haría el plan real, con identidades inventadas.
+priv fn sample_plan(st: AppState, mode: UninstallMode) -> UninstallPlan {
+    let .Some(i) = st.selected_app() else { return sample_plan_for(st.installed_apps[0], mode) }
+    sample_plan_for(st.installed_apps[i], mode)
+}
+
+priv fn sample_plan_for(app: InstalledApp, mode: UninstallMode) -> UninstallPlan {
+    let split = split_leftovers(app, mode, HOME)
+    let item = PlannedItem { path: app.path.clone(), is_dir: true, bytes: app.app_bytes ?? 0, dev: 1, ino: 1, group: AppItemRole.AppBundle.label(), reason: "La propia aplicación", use_finder: app.is_root_owned }
+    let plan = UninstallPlan { ident: app.clone(), mode, app: item, kept: split.kept.clone(), data_warning: sensitive_data_warning(app) }
+    for r in split.queued {
+        plan.leftovers.push(PlannedItem { path: r.path.clone(), is_dir: r.is_dir, bytes: r.bytes ?? 0, dev: 1, ino: 2, group: r.role.label(), reason: r.reason.clone() })
+    }
+    plan
+}
+
+priv fn result_state(theme: ui.tokens.Theme, failed: bool) -> AppState {
+    let st = uninstaller_state(theme, "Cuaderno de notas")
+    let plan = sample_plan(st, .KeepData)
+    let report = TrashReport { app_name: plan.ident.name.clone(), app_path: plan.app.path.clone(), kept: plan.kept.clone() }
+    if failed {
+        report.failed_count = 1
+        report.failures = [TrashFailure { path: plan.app.path.clone(), reason: "Cancelado por el usuario." }]
+        report.kept = []
+    } else {
+        report.moved_count = 2
+        report.failed_count = 1
+        report.moved_bytes = 660 * MB
+        report.moved = [MovedRecord { source_path: plan.app.path.clone(), trash_path: "$HOME/.Trash/Cuaderno de notas.app", bytes: 420 * MB }]
+        report.failures = [TrashFailure { path: "$HOME/Library/Caches/org.example.cuaderno", reason: "No tienes permiso para mover este elemento.", needs_admin: true }]
+    }
+    // Por el mismo camino que la app real: la app movida sale de la lista.
+    st.trash_ui = .Moving
+    st.apply_done(.TrashCompleted { gen: st.scan_gen, report, volume: st.account.stats })
+    st.loading_apps = false
+    st.pending_jobs = []
+    st
+}
+
+priv fn sample_history() -> Vec<HistoryItem> {
+    [
+        HistoryItem { ts: 3, when: "31 dic 2026, 10:12", source_path: "/Applications/Cuaderno de notas.app", trash_path: "$HOME/.Trash/Cuaderno de notas.app", bytes: 420 * MB, state: .InTrash }
+        HistoryItem { ts: 2, when: "31 dic 2026, 10:12", source_path: "$HOME/Library/Caches/org.example.fotolab", trash_path: "$HOME/.Trash/org.example.fotolab", bytes: 1 * GB, state: .Gone }
+        HistoryItem { ts: 1, when: "2 nov 2026, 18:40", source_path: "$HOME/Library/Preferences/org.example.cuaderno.plist", trash_path: "", bytes: 20_000, state: .Unknown }
+    ]
+}
+
+priv fn sample_build() -> AppBuild {
+    AppBuild { path: "/Applications/MacSweep.app", version: "0.1.0", config: .Some(UpdateConfig { base_url: "https://example.invalid/descargas", public_key: "clave" }) }
+}
+
+priv fn sample_manifest() -> Manifest {
+    Manifest {
+        version: "0.2.0"
+        zip_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+        zip_size: 9 * MB
+        minimum_macos: MinimumMacos { arm64: "15.0", x86_64: "13.0" }
+        notes: "• Botón «Actualizar» dentro de la app.\n• Explica mejor las copias de seguridad del iPhone, con un texto algo largo para comprobar que la línea se parte bien.\n\n• Arreglos menores.\n• Más detalles en el historial.\n• Y otra línea para que haya que desplazarse."
+    }
+}
+
+priv fn update_samples() -> Vec<(str, UpdateUi)> {
+    [
+        ("actualizar-inicio", UpdateUi.Idle)
+        ("actualizar-buscando", UpdateUi.Checking)
+        ("actualizar-al-dia", UpdateUi.UpToDate)
+        ("actualizar-disponible", UpdateUi.Available(sample_manifest()))
+        ("actualizar-descargando", UpdateUi.Downloading { received: 4 * MB, total: 9 * MB, version: "0.2.0" })
+        ("actualizar-lista-permiso", UpdateUi.Ready(PreparedUpdate { staging: "", app: "", version: "0.2.0", resets_permission: true }))
+        ("actualizar-instalando", UpdateUi.Installing("0.2.0"))
+        ("actualizar-error", UpdateUi.Failed(UpdateProblem.Offline.message()))
+        ("actualizar-error-largo", UpdateUi.Failed(UpdateProblem.NoPermission.message()))
+    ]
+}
+
+pub fn scenes(theme: ui.tokens.Theme) -> Vec<(str, AppState)> {
+    let out: Vec<(str, AppState)> = []
+    let overview = base_state(theme)
+    out.push(("resumen", move overview))
+    let explorer = base_state(theme)
+    explorer.section = .Explorer
+    out.push(("explorador", move explorer))
+    let large = base_state(theme)
+    large.section = .Explorer
+    large.explorer_tab = .LargeFiles
+    out.push(("explorador-grandes", move large))
+    let caches = base_state(theme)
+    caches.section = .Caches
+    caches.handle_msg(.SelectAllSafeCaches)
+    out.push(("limpieza", move caches))
+    let partial = base_state(theme)
+    partial.has_fda = false
+    partial.account.stats = VolumeStats { container_total: 500 * GB, container_free: 90 * GB, data_used: 360 * GB, valid: 1 }
+    out.push(("resumen-parcial", move partial))
+    let library = base_state(theme)
+    library.section = .Explorer
+    if library.disk.find_by_usual_path("$HOME/Library") is .Some(node) { library.explorer_node = node }
+    out.push(("explorador-biblioteca", move library))
+    let routes = base_state(theme)
+    routes.section = .Explorer
+    routes.show_explorer_paths = true
+    if routes.disk.find_by_usual_path("$HOME/Library/Caches") is .Some(node) { routes.explorer_node = node }
+    out.push(("explorador-rutas", move routes))
+    for details in [false, true] {
+        let hist = base_state(theme)
+        hist.section = .History
+        hist.history = sample_history()
+        hist.show_history_details = details
+        out.push((if details { "historial-detalles" } else { "historial" }, move hist))
+    }
+    let empty = base_state(theme)
+    empty.section = .History
+    out.push(("historial-vacio", move empty))
+    let cache_confirm = base_state(theme)
+    cache_confirm.section = .Caches
+    cache_confirm.handle_msg(.SelectAllSafeCaches)
+    cache_confirm.trash_ui = .Confirming {
+        gen: cache_confirm.scan_gen
+        plan: [
+            PlannedItem { path: "$HOME/Library/Caches/com.spotify.client", is_dir: true, bytes: 3 * GB, dev: 1, ino: 1, group: "Segura", reason: "Caché de Spotify" },
+            PlannedItem { path: "$HOME/Library/Caches/Google", is_dir: true, bytes: 2 * GB, dev: 1, ino: 2, group: "Segura", reason: "Caché de Google Chrome" },
+            PlannedItem { path: "$HOME/Library/Logs/Fotolab", is_dir: true, bytes: 180 * MB, dev: 1, ino: 3, group: "Segura", reason: "Registros de Fotolab" },
+        ]
+        safe_count: 3
+        safe_bytes: 5 * GB + 180 * MB
+        review_count: 0
+        review_bytes: 0
+        skipped_running: []
+    }
+    out.push(("limpieza-confirmar", move cache_confirm))
+
+    out.push(("desinstalar-normal", uninstaller_state(theme, "Cuaderno de notas")))
+    let keep = uninstaller_state(theme, "Cuaderno de notas")
+    keep.uninstall_mode = .KeepData
+    out.push(("desinstalar-conservar", move keep))
+    out.push(("desinstalar-bloqueada", uninstaller_state(theme, "Escudo VPN")))
+    out.push(("desinstalar-abierta", uninstaller_state(theme, "Fotolab")))
+    let notice = uninstaller_state(theme, "Fotolab")
+    notice.notice = "«Fotolab» sigue abierta: puede que tenga cambios sin guardar o una parte funcionando en segundo plano. Guarda tu trabajo, ciérrala desde la propia app y vuelve a intentarlo."
+    out.push(("desinstalar-aviso", move notice))
+    let details = uninstaller_state(theme, "Cuaderno de notas")
+    details.show_app_details = true
+    details.collapsed_app_groups = std.Set.new()
+    let _ = details.collapsed_app_groups.insert(0)
+    let _ = details.collapsed_app_groups.insert(1)
+    let _ = details.collapsed_app_groups.insert(2)
+    out.push(("desinstalar-detalles", move details))
+    let nofda = uninstaller_state(theme, "Cuaderno de notas")
+    nofda.has_fda = false
+    for i in 0..nofda.installed_apps.len() { nofda.installed_apps[i].data_incomplete = true }
+    out.push(("desinstalar-sin-permiso", move nofda))
+
+    for (name, app, mode) in [
+        ("confirmar-todo", "Cuaderno de notas", UninstallMode.DeleteAll)
+        ("confirmar-conservar", "Cuaderno de notas", UninstallMode.KeepData)
+        ("confirmar-datos-sensibles", "Contenedores Pro", UninstallMode.DeleteAll)
+    ] {
+        let st = uninstaller_state(theme, app)
+        st.uninstall_mode = mode
+        st.trash_ui = .ConfirmingUninstall { gen: st.scan_gen, plan: sample_plan(st, mode) }
+        out.push((name.clone(), move st))
+    }
+    let paths = uninstaller_state(theme, "Cuaderno de notas")
+    paths.show_confirm_details = true
+    paths.trash_ui = .ConfirmingUninstall { gen: paths.scan_gen, plan: sample_plan(paths, .KeepData) }
+    out.push(("confirmar-rutas", move paths))
+    let moving = uninstaller_state(theme, "Cuaderno de notas")
+    moving.trash_ui = .Moving
+    moving.moving_app = "Cuaderno de notas"
+    out.push(("progreso", move moving))
+    out.push(("resultado", result_state(theme, false)))
+    out.push(("resultado-fallido", result_state(theme, true)))
+    for (name, update) in update_samples() {
+        let st = base_state(theme)
+        st.build = sample_build()
+        st.update_open = true
+        st.update = update.clone()
+        out.push((name.clone(), move st))
+    }
+    let unset = base_state(theme)
+    unset.build = AppBuild { path: "/Applications/MacSweep.app", version: "0.1.0" }
+    unset.update_open = true
+    out.push(("actualizar-sin-configurar", move unset))
+    let busy = base_state(theme)
+    busy.build = sample_build()
+    busy.update_open = true
+    busy.scanning = true
+    busy.scan_done = false
+    busy.update = .Available(sample_manifest())
+    out.push(("actualizar-ocupado", move busy))
+    out
+}
+
+priv fn render_one(st: AppState, w: f32, h: f32, path: str) -> bool needs { ui.WindowHost, MacOs } {
+    let sh = ui.Window.open(w, h, "MacSweep", st.theme, ui.SurfaceMode.Headless)
+    if !sh.is_open() { return false }
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(4096, w, h)
+    let pixels: std.bytes.Bytes = std.bytes.Bytes.new()
+    let size = 0u64
+    // Varios fotogramas para que se asienten la medida del texto y las transiciones.
+    for _ in 0..40 {
+        scene.invalidate()
+        let kind = scene.step_host_with(st, mut sh, |s: AppState, mut v: ui.View<Msg>| -> () { draw_window(.Main, s, mut v) })
+        let _ = sh.present_offscreen(mut scene, kind, true)
+        size = sh.pixel_size().byte_len()
+    }
+    if size == 0 { return false }
+    pixels = std.bytes.Bytes.zeroed(size)
+    let got = { let into: [u8] = pixels.slice_mut(0, size); sh.read_pixels(mut into) }
+    if got != size { return false }
+    let px = sh.pixel_size()
+    write_png(path, pixels.view_of(), px.w, px.h)
+}
+
+pub fn run_render(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, ui.WindowHost, MacOs } {
+    let ready = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !ready {
+        std.sys.Stdio.eprintln("No se pudo crear la carpeta de salida.")
+        return 2
+    }
+    let failed = 0u64
+    let written = 0u64
+    for (w, h) in [(1120.0f32, 740.0f32), (960.0f32, 640.0f32)] {
+        for theme in [ui.tokens.Theme.Light, ui.tokens.Theme.Dark] {
+            let tone = match theme { .Dark => "oscuro", .Light => "claro" }
+            for (name, st) in scenes(theme) {
+                if render_one(st, w, h, "$dir/$name-${w.to_u64()}-$tone.png") { written += 1 } else { failed += 1 }
+            }
+        }
+    }
+    let ok = try { std.sys.Stdio.write_out(std.bytes.of_str("$written imágenes en $dir ($failed con error)\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if ok && failed == 0 { 0 } else { 1 }
+}

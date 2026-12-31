@@ -1,0 +1,652 @@
+/// Punto de entrada de MacSweep: modo GUI con `ui.app.Runner` + workers independientes (escritorio y escaneo)
+/// y modos CLI (`--probe`, `--scan`, `--apps`, `--render <dir>`).
+namespace macsweep
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, BulkFs, MacOs, Updater, ui.WindowHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Garantía a nivel de kernel: jamás materializar archivos dataless de iCloud.
+        disable_dataless_materialization()
+        let args = std.os.args()
+        if args.len() > 1 && args[0] == "--relaunch-after" {
+            return relaunch_after(args[1])
+        }
+        if !args.is_empty() && args[0] == "--version" {
+            return say(version_label(read_app_build().version), 0)
+        }
+        if args.len() > 1 && args[0] == "--verify-release" {
+            return run_cli_verify(args[1])
+        }
+        if !args.is_empty() && args[0] == "--update-now" {
+            return run_cli_update(args)
+        }
+        if !args.is_empty() && args[0] == "--probe" {
+            return run_phase0_probe()
+        }
+        if !args.is_empty() && args[0] == "--scan" {
+            let target = if args.len() > 1 { args[1].clone() } else { "/" }
+            return run_cli_scan(target)
+        }
+        if !args.is_empty() && args[0] == "--apps" {
+            return run_cli_apps()
+        }
+        if args.len() > 1 && args[0] == "--render" {
+            return run_render(args[1])
+        }
+        run_gui()
+    }
+}
+
+priv fn say(text: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    let line = text.clone()
+    line.push("\n")
+    let wrote = try { std.sys.Stdio.write_out(line)?; true } catch { std.sys.IoError { .. } => false }
+    if wrote { code } else { 1 }
+}
+
+/// La usa `scripts/release.sh`: comprueba la publicación como lo hará la app instalada.
+priv fn run_cli_verify(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, Updater } {
+    let .Some(config) = read_app_build().config else { return say("Este paquete no tiene actualizaciones configuradas.", 1) }
+    try {
+        let m = verify_release(dir, config)?
+        say("Publicación correcta: versión ${m.version} (${size_text(m.zip_size)}).", 0)
+    } catch {
+        UpdateFailed { problem } => say(problem.message(), 1)
+    }
+}
+
+/// `--update-now`: el mismo camino que el botón, sin ventana, usando solo la configuración del
+/// paquete. Opciones: `--accept-permission-reset`, `--discard-old`, `--no-relaunch`.
+priv fn run_cli_update(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks, MacOs, Updater } {
+    let build = read_app_build()
+    let machine = read_machine()
+    try {
+        let .Some(manifest) = check_for_update(build, machine)? else {
+            return say("Ya tienes la última versión (${build.version}).", 0)
+        }
+        let _ = say("Versión nueva: ${manifest.version} (tienes la ${build.version}). Descargando…", 0)
+        let active = std.sync.Atomic.new(1u64)
+        let prepared = prepare_update(build, machine, manifest, active, 1, |_n: u64| -> () {})?
+        if prepared.resets_permission {
+            let _ = say("Aviso: la firma cambia y macOS olvidará el Acceso total al disco.", 0)
+            if !args.contains("--accept-permission-reset") {
+                discard_update(prepared)
+                return say("No se ha instalado. Añade --accept-permission-reset para continuar.", 3)
+            }
+        }
+        let version = prepared.version.clone()
+        install_update(build, machine, prepared, if args.contains("--discard-old") { OldCopy.Discard } else { OldCopy.Trash })?
+        let _ = say("Instalada la versión $version en ${build.path}.", 0)
+        if !args.contains("--no-relaunch") && !schedule_relaunch(build.path) {
+            return say("No se pudo reabrir: abre MacSweep a mano.", 1)
+        }
+        0
+    } catch {
+        UpdateFailed { problem } => say(problem.message(), 1)
+    }
+}
+
+/// Worker de actualizaciones: aparte, para no frenar al resto mientras descarga.
+priv fn update_worker(
+    jobs: std.sync.Channel<Job>,
+    results: std.sync.Channel<Done>,
+    active: std.sync.Atomic<u64>,
+    build: AppBuild,
+) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, MacOs, Updater } {
+    let machine = read_machine()
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        match move job {
+            .CheckUpdate => {
+                let done: Done = try {
+                    .UpdateChecked { manifest: check_for_update(build, machine)?, problem: .None }
+                } catch {
+                    UpdateFailed { problem } => .UpdateChecked { manifest: .None, problem: .Some(problem) }
+                }
+                let _ = results.try_send(move done)
+            }
+            .DownloadUpdate { gen, manifest } => {
+                let done: Done = try {
+                    let prepared = prepare_update(build, machine, manifest, active, gen, |received: u64| -> () {
+                        let _ = results.try_send(.UpdateProgress { gen, received })
+                    })?
+                    .UpdatePrepared { gen, prepared: .Some(move prepared), problem: .None }
+                } catch {
+                    UpdateFailed { problem } => .UpdatePrepared { gen, prepared: .None, problem: .Some(problem) }
+                }
+                let _ = results.try_send(move done)
+            }
+            .InstallUpdate(prepared) => {
+                let done: Done = try {
+                    install_update(build, machine, prepared, .Trash)?
+                    .UpdateInstalled { problem: .None, relaunching: schedule_relaunch(build.path) }
+                } catch {
+                    UpdateFailed { problem } => .UpdateInstalled { problem: .Some(problem), relaunching: false }
+                }
+                let _ = results.try_send(move done)
+            }
+            .DiscardUpdate(prepared) => discard_update(prepared)
+            _ => {}
+        }
+        continue()
+    }
+}
+
+priv fn run_cli_apps() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, MacOs } {
+    let home = normalize_home(std.sys.Env.var("HOME") ?? "")
+    let apps = discover_installed_apps(home, .None)
+    let out = "=== MacSweep Fase 3 — Apps detectadas (${apps.len()}) ===\n"
+    out.push("Acceso total al disco: ${if has_full_disk_access() { "SI" } else { "NO" }}. [x] = marcado por defecto, [ ] = por revisar.\n")
+    if !apps.is_empty() {
+        for note in apps[0].inspection_notes { out.push("AVISO: $note\n") }
+    }
+    for i in 0..apps.len() {
+        let a = apps[i]
+        let flags = ""
+        if a.is_running { flags.push(" [ABIERTA]") }
+        if a.running_unknown { flags.push(" [ESTADO ABIERTA DESCONOCIDO]") }
+        if a.is_root_owned { flags.push(" [ROOT]") }
+        if a.is_other_user { flags.push(" [OTRO USUARIO]") }
+        if a.is_apple { flags.push(" [APPLE]") }
+        if a.is_symlink { flags.push(" [SYMLINK -> ${a.real_path}]") }
+        if a.is_wrapped { flags.push(" [IOS]") }
+        if a.needs_official_uninstaller { flags.push(" [DESINSTALADOR OFICIAL]") }
+        if a.official_uninstaller_path != "" { flags.push(" [DESINSTALADOR: ${a.official_uninstaller_path}]") }
+        if a.has_duplicate_id { flags.push(" [DUPLICADA]") }
+        if a.has_shared_id { flags.push(" [ID COMPARTIDO]") }
+        if a.code_incomplete { flags.push(" [INCOMPLETA]") }
+        out.push("${i + 1}. ${a.name} (${a.bundle_id})$flags — ${a.related.len()} relacionados\n")
+        for r in a.related {
+            let tag = match r.confidence {
+                .BundleIdExact => "EXACT"
+                .BundleIdPrefix => "PREFIX"
+                .AppGroup => "GROUP"
+                .VendorRule => "VENDOR"
+                .NameOnly => "NAME_ONLY"
+            }
+            out.push("     ${if r.selected { "[x]" } else { "[ ]" }} [${r.role.label()} | $tag${if r.needs_admin { " | ADMIN" } else { "" }}] ${r.path}\n")
+            if r.launch_program != "" { out.push("           Program: ${r.launch_program}\n") }
+            if !r.selected { out.push("           Motivo: ${r.reason}\n") }
+        }
+        if !a.shared_groups_skipped.is_empty() {
+            out.push("     (Grupos compartidos protegidos: ${std.text.join(a.shared_groups_skipped, ", ")})\n")
+        }
+    }
+    let wrote = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
+    if wrote { 0 } else { 1 }
+}
+
+priv fn run_cli_scan(target: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.os.Libc, BulkFs, MacOs } {
+    let home = normalize_home(std.sys.Env.var("HOME") ?? "")
+    let has_fda = has_full_disk_access()
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u32()
+    let root = real_root(target)
+    let disk = Disk.new(root, now)
+    let scan = Scan.new(home, !has_fda)
+    defer (move scan).close()
+
+    let start = std.perf.now_ns()
+    scope {
+        let reader = fork { scan.run(root) }
+        while scan.merge_into(mut disk, 100_000_000) {
+            let _ = try { std.tasks.sleep(std.time.millis(2))? } catch {
+                std.tasks.Cancelled { .. } => { scan.cancel(); break }
+            }
+        }
+        scan.cancel()
+        reader.join_ok()
+    }
+    let read_ms = (std.perf.now_ns() - start) / 1_000_000
+    disk.finish()
+
+    let running = running_app_bundle_ids()
+    let breakdown = compute_breakdown_with_running(disk, home, running)
+    let account = VolumeAccount {
+        stats: read_volume_stats()
+        scanned_total: disk.bytes(0)
+        local_snapshots: count_local_snapshots()
+    }
+    let out = "=== MacSweep Scan ($target) ===\n"
+    out.push("Tiempo: $read_ms ms | Archivos: ${disk.files} | Nodos: ${disk.nodes.len()} | Total: ${size_text(disk.bytes(0))}\n")
+    out.push("Carpetas omitidas — TCC/usuario: ${disk.denied_tcc}, reservadas macOS: ${disk.denied_system}, errores: ${disk.scan_errors}, dataless/montaje: ${disk.skipped}\n")
+    out.push("Categorías (suma = ${size_text(breakdown.sum_categories())}):\n")
+    for c in ALL_CATEGORIES {
+        let b = breakdown.totals[c.ix()]
+        if b > 0 { out.push("  ${c.label()}: ${size_text(b)}\n") }
+    }
+    out.push("Cachés seguras: ${size_text(breakdown.safe_caches_bytes)} | Para revisar: ${size_text(breakdown.review_caches_bytes)} (${breakdown.cache_candidates.len()} elementos)\n")
+    if target == "/" && account.stats.is_valid() {
+        out.push("Volumen Data usado: ${size_text(account.data_used())} | No identificado: ${size_text(account.unexplained_data())}")
+        if account.overcounted_data() > 0 {
+            out.push(" | Sobreconteo APFS: ${size_text(account.overcounted_data())}")
+        }
+        out.push(" | Snapshots locales: ${account.local_snapshots}\n")
+    }
+    let wrote = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
+    if wrote && breakdown.sum_categories() == disk.bytes(0) + disk.moved_to_trash_bytes { 0 } else { 1 }
+}
+
+priv fn run_phase0_probe() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, MacOs } {
+    let theme = system_theme()
+    let theme_name = match theme { .Dark => "Oscuro", .Light => "Claro" }
+    let has_fda = has_full_disk_access()
+    let vol = read_volume_stats()
+    let running = running_app_bundle_ids()
+
+    let out = "=== MacSweep Probe (solo lectura) ===\n"
+    out.push("Tema macOS: $theme_name\n")
+    out.push("Acceso total al disco (TCC): ${if has_fda { "SI" } else { "NO" }}\n")
+    out.push("Apps abiertas detectadas: ${running.len()}\n")
+    out.push("Estadísticas de volumen válidas: ${if vol.is_valid() { "SI" } else { "NO" }}\n")
+    out.push("Contenedor APFS total: ${size_text(vol.container_total)} (${vol.container_total} B)\n")
+    out.push("Contenedor APFS libre: ${size_text(vol.container_free)} (${vol.container_free} B)\n")
+    out.push("Contenedor APFS usado: ${size_text(vol.container_used())} (${vol.container_used()} B)\n")
+    out.push("Volumen Data usado (ATTR_VOL_SPACEUSED): ${size_text(vol.data_used)} (${vol.data_used} B)\n")
+    out.push("macOS y volúmenes auxiliares: ${size_text(vol.system_volumes_used())} (${vol.system_volumes_used()} B)\n")
+    out.push("Disponible importante (macOS): ${size_text(vol.important_avail)}\n")
+    out.push("Espacio purgable estimado: ${size_text(vol.purgeable)}\n")
+
+    let safety_ok = try {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-probe")?
+        defer { let _ = try tmp.close() }
+        let fake_home = tmp.path()
+        let caches_dir = "$fake_home/Library/Caches"
+        std.sys.Fs.make_dir_all(caches_dir)?
+        let sample = "$caches_dir/probe.txt"
+        std.sys.write_text(sample, "macsweep probe")?
+        let .Some((dev, ino, is_dir)) = inspect_for_plan(sample) else {
+            out.push("Verificación de seguridad: ERROR inspect_for_plan\n")
+            return 1
+        }
+        let item = PlannedItem { node: 0, path: sample, is_dir, bytes: 14, dev, ino, group: "Probe", reason: "Solo lectura" }
+        let verified = verify_planned_item(item, fake_home, .CacheCleanup) is .None
+        let blocked_root = verify_planned_item(
+            PlannedItem { path: "$fake_home/Library/Caches/", is_dir: true, bytes: 0, dev, ino, group: "Hostil", reason: "test" },
+            fake_home,
+            .CacheCleanup,
+        ) is .Some(_)
+        let ok = verified && blocked_root
+        out.push("Pipeline de seguridad (lstat + bloqueo de rutas hostiles): ${if ok { "OK" } else { "ERROR" }}\n")
+        ok
+    } catch {
+        std.sys.IoError { .. } => {
+            out.push("Pipeline de seguridad: ERROR IO\n")
+            false
+        }
+    }
+
+    let wrote = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
+    if wrote && vol.is_valid() && vol.data_used > 0 && safety_ok { 0 } else { 1 }
+}
+
+priv struct ScanCmd {
+    gen: u64
+    root: str
+    home: str
+}
+
+/// Worker dedicado al escaneo: solo LEE `active_gen` (nunca lo sobrescribe), evitando carreras
+/// de cancelación (A1) y omitiendo `tmutil` al cancelar o cerrar (M2).
+priv fn scan_worker(
+    cmds: std.sync.Channel<ScanCmd>,
+    results: std.sync.Channel<Done>,
+    active_gen: std.sync.Atomic<u64>,
+) needs { std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Fs, BulkFs, MacOs } {
+    loop {
+        let cmd = try { cmds.recv()? } catch { std.sync.ChannelClosed {} => return }
+        // Comprobar cancelación ANTES de arrancar el escaneo (A1).
+        if active_gen.load(.Acquire) != cmd.gen {
+            let _ = results.try_send(.ScanFinished {
+                gen: cmd.gen
+                cancelled: true
+                elapsed_ms: 0
+                snapshots: 0
+                volume: read_volume_stats()
+                has_fda: has_full_disk_access()
+                running_apps: std.Set.new()
+            })
+            continue()
+        }
+        // Re-comprobar permiso TCC al inicio de cada escaneo (A5).
+        let current_fda = has_full_disk_access()
+        let scan = Scan.new(cmd.home, !current_fda)
+        defer (move scan).close()
+        let start = std.perf.now_ns()
+        let cancelled = false
+        scope {
+            let reader = fork { scan.run(cmd.root) }
+            loop {
+                if active_gen.load(.Acquire) != cmd.gen {
+                    scan.cancel()
+                    cancelled = true
+                }
+                let got = scan.next_batch()
+                if got is .Some(batch) {
+                    if !cancelled {
+                        let _ = results.try_send(.ScanBatch { gen: cmd.gen, batch })
+                    }
+                    continue()
+                }
+                break
+            }
+            reader.join_ok()
+        }
+        let elapsed_ms = (std.perf.now_ns() - start) / 1_000_000
+        let snaps = if cancelled { 0 } else { count_local_snapshots() }
+        let running = if cancelled { std.Set.new() } else { running_app_bundle_ids() }
+        let app_names: Vec<(str, str)> = []
+        if !cancelled {
+            let (found, _) = list_app_identities(DiscoveryRoots.standard(cmd.home, current_fda).app_dirs)
+            for a in found { app_names.push((a.id.clone(), a.name.clone())) }
+        }
+        let _ = results.try_send(.ScanFinished {
+            gen: cmd.gen
+            cancelled
+            elapsed_ms
+            snapshots: snaps
+            volume: read_volume_stats()
+            has_fda: current_fda
+            running_apps: move running
+            app_names: move app_names
+        })
+        continue()
+    }
+}
+
+priv fn desktop_worker(
+    jobs: std.sync.Channel<Job>,
+    results: std.sync.Channel<Done>,
+    home: str,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, MacOs } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        match move job {
+            .RefreshSystem => {
+                let _ = results.try_send(.SystemInfo {
+                    theme: system_theme()
+                    has_fda: has_full_disk_access()
+                    volume: read_volume_stats()
+                    snapshots: count_local_snapshots()
+                })
+            }
+            .OpenFdaSettings => {
+                if !open_full_disk_access_settings() {
+                    let _ = results.try_send(.Notice("No se pudieron abrir los Ajustes del Sistema automáticamente."))
+                }
+            }
+            .OpenTrash => {
+                if !open_trash_in_finder() {
+                    let _ = results.try_send(.Notice("No se pudo abrir la Papelera en Finder."))
+                }
+            }
+            .Reveal(path) => {
+                let _ = reveal_in_finder(path)
+            }
+            .PrepareCacheTrash { gen, items } => {
+                // Construye el plan inmutable ANTES de abrir el diálogo de confirmación (A2 + A4).
+                let running = running_app_bundle_ids()
+                let plan: Vec<PlannedItem> = []
+                let skipped_running: Vec<str> = []
+                let safe_count: u64 = 0
+                let safe_bytes: u64 = 0
+                let review_count: u64 = 0
+                let review_bytes: u64 = 0
+
+                for req in items {
+                    if cache_belongs_to_running_app(req.name, running) {
+                        skipped_running.push(req.path.clone())
+                        continue
+                    }
+                    if inspect_for_plan(req.path) is .Some((dev, ino, is_dir)) {
+                        // Si teníamos la identidad del escaneo (`dir_ids`), verificar que no cambió.
+                        if req.scan_dev != 0 && req.scan_ino != 0 && (dev != req.scan_dev || ino != req.scan_ino) {
+                            continue
+                        }
+                        if req.group == "Segura" {
+                            safe_count += 1
+                            safe_bytes += req.bytes
+                        } else {
+                            review_count += 1
+                            review_bytes += req.bytes
+                        }
+                        plan.push(PlannedItem {
+                            node: req.node
+                            path: req.path.clone()
+                            is_dir
+                            bytes: req.bytes
+                            dev
+                            ino
+                            group: req.group.clone()
+                            reason: req.reason.clone()
+                        })
+                    }
+                }
+                let _ = results.try_send(.PlanPrepared {
+                    gen
+                    plan: dedupe_nested_plan(plan)
+                    safe_count
+                    safe_bytes
+                    review_count
+                    review_bytes
+                    skipped_running
+                })
+            }
+            .ExecuteCacheTrash { gen, plan } => {
+                // Re-comprobar apps abiertas justo antes de mover (A4).
+                let running = running_app_bundle_ids()
+                let ready: Vec<PlannedItem> = []
+                let pre_failures: Vec<TrashFailure> = []
+                for it in plan {
+                    let parts = it.path.split("/")
+                    let base = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+                    if cache_belongs_to_running_app(base, running) {
+                        pre_failures.push(TrashFailure {
+                            path: it.path.clone()
+                            reason: "La aplicación se abrió antes de mover la caché."
+                        })
+                    } else {
+                        ready.push(it.clone())
+                    }
+                }
+                let now_sec = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+                let report = execute_trash_plan(ready, home, .CacheCleanup, now_sec)
+                for pf in pre_failures {
+                    report.failed_count += 1
+                    report.failures.push(pf.clone())
+                }
+                let _ = results.try_send(.TrashCompleted { gen, report, volume: read_volume_stats() })
+            }
+            .CheckTrashEmptied { moved } => {
+                let tally = tally_trash(moved)
+                let _ = results.try_send(.TrashEmptiedCheck {
+                    remaining: tally.remaining
+                    unknown: tally.unknown
+                    freed_bytes: tally.freed_bytes
+                    volume: read_volume_stats()
+                })
+            }
+            .LoadInstalledApps => {
+                let apps = discover_installed_apps(home, .None)
+                let _ = results.try_send(.InstalledAppsLoaded(move apps))
+            }
+            .PrepareUninstall { gen, app, mode } => {
+                let path = app.path.clone()
+                // Una copia instalada después de cargar la lista comparte los datos.
+                if !app.has_duplicate_id {
+                    let check = check_other_copy(app, DiscoveryRoots.standard(home, true).app_dirs)
+                    if check != .Alone {
+                        let reason = if check == .Copied {
+                            "Hay otra copia de «${app.name}» instalada desde que se cargó la lista. Como comparten datos, ahora solo se puede quitar la aplicación: revisa y vuelve a pulsar «Desinstalar…»."
+                        } else {
+                            "No pudimos comprobar si hay otra copia de «${app.name}». Vuelve a intentarlo."
+                        }
+                        let _ = results.try_send(.UninstallRefused { gen, reason, path, running: false, duplicate: check == .Copied })
+                        continue()
+                    }
+                }
+                let done: Done = try {
+                    .UninstallPlanned { gen, plan: build_uninstall_plan(app, mode, home, running_apps_info())? }
+                } catch {
+                    PlanRefused { reason, running } => .UninstallRefused { gen, reason, path, running }
+                }
+                let _ = results.try_send(move done)
+            }
+            .ExecuteUninstall { gen, plan } => {
+                let now_sec = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+                provide { UninstallSys.Mac } {
+                    let report = execute_uninstall(plan, home, now_sec)
+                    let _ = results.try_send(.TrashCompleted { gen, report, volume: read_volume_stats() })
+                }
+            }
+            .CloseApp(app) => {
+                provide { UninstallSys.Mac } {
+                    let _ = results.try_send(.AppCloseResult { path: app.path.clone(), message: close_app(app, 15_000) })
+                }
+            }
+            .LoadHistory => {
+                let loaded = load_history(home)
+                let failed = loaded is .None
+                let _ = results.try_send(.HistoryLoaded { items: (move loaded).unwrap_or([]), failed })
+            }
+            .StartScan { .. } | .CancelScan => {}
+            .CheckUpdate | .DownloadUpdate { .. } | .CancelUpdate | .InstallUpdate(_) | .DiscardUpdate(_) => {}
+        }
+        continue()
+    }
+}
+
+priv fn run_gui() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, ui.WindowHost, std.tasks.Tasks, BulkFs, MacOs, Updater } {
+    let home = normalize_home(std.sys.Env.var("HOME") ?? "")
+    let build = read_app_build()
+    let initial = AppState.new(home, system_theme(), has_full_disk_access(), read_volume_stats(), count_local_snapshots())
+
+    let desktop_jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer (move desktop_jobs).release()
+    let scan_cmds: std.sync.Channel<ScanCmd> = std.sync.Channel.unbounded()
+    defer (move scan_cmds).release()
+    let results: std.sync.Channel<Done> = std.sync.Channel.unbounded()
+    defer (move results).release()
+    let active_gen = std.sync.Atomic.new(0u64)
+    let update_jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer (move update_jobs).release()
+    let active_update = std.sync.Atomic.new(0u64)
+
+    let state = move initial
+    state.build = AppBuild { path: build.path.clone(), version: build.version.clone(), config: build.config.clone() }
+    for j in std.mem.replace(mut state.pending_jobs, []) {
+        let owned = j.clone()
+        dispatch_job(move owned, desktop_jobs, scan_cmds, active_gen, update_jobs, active_update)
+    }
+
+    scope {
+        let w_desktop = fork { desktop_worker(desktop_jobs, results, home) }
+        let w_scan = fork { scan_worker(scan_cmds, results, active_gen) }
+        let w_update = fork { update_worker(update_jobs, results, active_update, build) }
+        {
+            let runner = ui.app.Runner.open<WinId, Msg>()
+            defer runner.close()
+
+            let keep_running = true
+            while keep_running {
+                keep_running = runner.next(
+                    mut state,
+                    |st: AppState, mut sh: ui.app.Shell<WinId, Msg>| -> () {
+                        let spec = ui.app.WindowSpec {
+                            kind: ui.app.WindowKind.Standard {
+                                initial_size: ui.Size { w: 1120.0, h: 740.0 }
+                                min: .Some(ui.Size { w: 960.0, h: 640.0 })
+                                toolbar: ui.app.Toolbar.Unified { sidebar_w: SIDEBAR_W }
+                            }
+                            theme: st.theme
+                            capacity: 2048u64
+                        }
+                        sh.window_with(WinId.Main, "MacSweep", spec)
+                        // Frecuencia adaptativa: 33 ms activo (escaneo/movimiento), 250 ms en reposo.
+                        let poll_ms = if st.scanning || st.is_moving_trash() || st.update is .Downloading { .. } { 33i64 } else { 250i64 }
+                        sh.every("poll", std.time.millis(poll_ms), Msg.Tick)
+                        sh.on_quit(Msg.Quit)
+                    },
+                    draw_window,
+                    |mut st: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>| -> () {
+                        if msg is .Quit {
+                            active_gen.store(0, .Release)
+                            active_update.store(0, .Release)
+                            cmds.quit()
+                            return
+                        }
+                        // Vaciar resultados del worker solo en `Tick` para que un clic no se aplique sobre un árbol cambiado.
+                        if msg is .Tick {
+                            let start = std.perf.now_ns()
+                            while results.try_recv() is .Ok(done) {
+                                st.apply_done(move done)
+                                if std.perf.now_ns() - start > 5_000_000 { break }
+                            }
+                        } else {
+                            st.handle_msg(move msg)
+                        }
+                        for j in std.mem.replace(mut st.pending_jobs, []) {
+                            let owned = j.clone()
+                            dispatch_job(move owned, desktop_jobs, scan_cmds, active_gen, update_jobs, active_update)
+                        }
+                        if st.quit_requested {
+                            active_gen.store(0, .Release)
+                            cmds.quit()
+                        }
+                    },
+                )
+            }
+        }
+        // La ventana ya está cerrada (`runner.close()` ejecutado) antes de esperar a los workers (M2).
+        active_gen.store(0, .Release)
+        active_update.store(0, .Release)
+        // Una descarga lista que no se llegó a instalar no se deja en el disco.
+        if state.update is .Ready(p) {
+            let owned = p.clone()
+            let _ = update_jobs.try_send(.DiscardUpdate(move owned))
+        }
+        scan_cmds.close()
+        desktop_jobs.close()
+        update_jobs.close()
+        w_update.join_ok()
+        w_scan.join_ok()
+        w_desktop.join_ok()
+    }
+    0
+}
+
+priv fn dispatch_job(
+    move j: Job,
+    desktop_jobs: std.sync.Channel<Job>,
+    scan_cmds: std.sync.Channel<ScanCmd>,
+    active_gen: std.sync.Atomic<u64>,
+    update_jobs: std.sync.Channel<Job>,
+    active_update: std.sync.Atomic<u64>,
+) {
+    match move j {
+        .StartScan { gen, root, home, .. } => {
+            active_gen.store(gen, .Release)
+            let _ = scan_cmds.try_send(ScanCmd { gen, root, home })
+        }
+        .CancelScan => {
+            active_gen.store(0, .Release)
+        }
+        .CancelUpdate => {
+            active_update.store(0, .Release)
+        }
+        .DownloadUpdate { gen, manifest } => {
+            active_update.store(gen, .Release)
+            let _ = update_jobs.try_send(.DownloadUpdate { gen, manifest })
+        }
+        .CheckUpdate => {
+            let _ = update_jobs.try_send(.CheckUpdate)
+        }
+        .InstallUpdate(p) => {
+            let _ = update_jobs.try_send(.InstallUpdate(move p))
+        }
+        .DiscardUpdate(p) => {
+            let _ = update_jobs.try_send(.DiscardUpdate(move p))
+        }
+        other => {
+            let _ = desktop_jobs.try_send(move other)
+        }
+    }
+}

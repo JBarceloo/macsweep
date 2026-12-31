@@ -1,0 +1,1072 @@
+/// Motor de descubrimiento y emparejamiento seguro del Desinstalador de Aplicaciones (Fase 3).
+/// Principio ante cualquier ambigüedad: conservar. Un archivo de propiedad dudosa no se propone,
+/// o se propone desmarcado con el motivo visible; una inspección fallida o truncada cuenta como
+/// compartida/incompleta. Las carpetas raíz son inyectables para probar con árboles temporales.
+namespace macsweep
+
+@derive(Copy, Eq)
+pub enum AppItemRole {
+    AppBundle
+    LaunchAgent
+    Cache
+    SettingsAndData
+}
+
+pub fn AppItemRole.label(r: AppItemRole) -> str {
+    match r {
+        .AppBundle => "Aplicación"
+        .LaunchAgent => "Componentes de arranque"
+        .Cache => "Cachés y temporales"
+        .SettingsAndData => "Ajustes y datos de la app"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum MatchConfidence {
+    BundleIdExact
+    BundleIdPrefix
+    AppGroup
+    VendorRule
+    NameOnly
+}
+
+pub struct AppRelatedFile {
+    pub path: str
+    pub is_dir: bool
+    pub bytes: Option<u64> = .None
+    pub role: AppItemRole
+    pub confidence: MatchConfidence
+    pub reason: str
+    pub selected: bool = false
+    pub needs_admin: bool = false
+    pub launch_label: str = ""
+    pub launch_program: str = ""
+    /// Si el agente ejecuta una app auxiliar incrustada, su identificador; "" si no.
+    pub launch_helper_id: str = ""
+}
+
+pub struct InstalledApp {
+    pub name: str
+    pub bundle_id: str
+    pub version: str
+    pub path: str
+    pub real_path: str = ""
+    pub team_id: str = ""
+    pub app_groups: Vec<str> = []
+    pub extra_ids: Vec<str> = []
+    pub nested_names: Vec<str> = []
+    pub app_bytes: Option<u64> = .None
+    pub is_running: bool = false
+    pub running_unknown: bool = false
+    pub is_root_owned: bool = false
+    pub is_other_user: bool = false
+    pub is_immutable: bool = false
+    pub is_restricted: bool = false
+    pub is_symlink: bool = false
+    pub is_wrapped: bool = false
+    pub is_apple: bool = false
+    pub has_system_extension: bool = false
+    pub has_duplicate_id: bool = false
+    pub has_shared_id: bool = false
+    pub code_incomplete: bool = false
+    pub needs_official_uninstaller: bool = false
+    pub official_uninstaller_path: str = ""
+    /// Sin Acceso total al disco, o una carpeta de Biblioteca ilegible: puede faltar algo suyo.
+    pub data_incomplete: bool = false
+    pub inspection_notes: Vec<str> = []
+    pub shared_groups_skipped: Vec<str> = []
+    pub related: Vec<AppRelatedFile> = []
+}
+
+/// Bytes de lo que está marcado (app + restos marcados) entre lo ya medido.
+pub fn InstalledApp.total_bytes(app: InstalledApp) -> u64 {
+    (app.app_bytes ?? 0) + app.related_bytes()
+}
+
+/// Bytes de los restos marcados por defecto.
+pub fn InstalledApp.related_bytes(app: InstalledApp) -> u64 {
+    let sum: u64 = 0
+    for r in app.related {
+        if r.selected { sum += r.bytes ?? 0 }
+    }
+    sum
+}
+
+/// Bytes de los restos desmarcados («por revisar»), nunca sumados al total.
+pub fn InstalledApp.review_bytes(app: InstalledApp) -> u64 {
+    let sum: u64 = 0
+    for r in app.related {
+        if !r.selected { sum += r.bytes ?? 0 }
+    }
+    sum
+}
+
+pub fn InstalledApp.has_unmeasured(app: InstalledApp) -> bool {
+    if app.app_bytes is .None { return true }
+    for r in app.related {
+        if r.selected && r.bytes is .None { return true }
+    }
+    false
+}
+
+pub fn InstalledApp.can_have_related(app: InstalledApp) -> bool {
+    !app.is_symlink && !app.has_duplicate_id && !app.is_apple && !app.is_hidden()
+}
+
+/// Apps que no se listan: sin identificador, el propio MacSweep y las del sistema sellado.
+pub fn InstalledApp.is_hidden(app: InstalledApp) -> bool {
+    app.bundle_id == "" || app.name == "" || app.is_restricted || app.real_path.starts_with("/System/") ||
+        std.text.ascii_lower_str(app.bundle_id) == "com.macsweep.app"
+}
+
+/// Condición para ofrecer «Eliminar todo» como completo. No poder comprobar quién comparte un
+/// grupo no la impide: esos grupos quedan sin marcar.
+pub fn InstalledApp.allows_delete_all(app: InstalledApp) -> bool {
+    !app.data_incomplete && !app.is_symlink && !app.is_wrapped &&
+        !app.is_apple && !app.needs_official_uninstaller && !app.has_duplicate_id
+}
+
+/// Parsea el bloque `clave=valor` devuelto por `macsweep_inspect_app_bundle` (sin filtrar).
+pub fn parse_bundle_raw(path: str, raw: str) -> InstalledApp {
+    let app = InstalledApp { name: "", bundle_id: "", version: "", path: path.clone(), real_path: path.clone() }
+    for line in raw.lines() {
+        let eq = try { line.find("=")? } catch { NotFound {} => continue }
+        let k = line[0..eq].clone()
+        let v = line[eq + 1..line.len()].clone()
+        match k {
+            "id" => app.bundle_id = v
+            "name" => app.name = v
+            "version" => app.version = v
+            "team" => app.team_id = v
+            "real" => if v != "" { app.real_path = v }
+            "root" => app.is_root_owned = v == "1"
+            "other_user" => app.is_other_user = v == "1"
+            "immutable" => app.is_immutable = v == "1"
+            "restricted" => app.is_restricted = v == "1"
+            "symlink" => app.is_symlink = v == "1"
+            "wrapped" => app.is_wrapped = v == "1"
+            "sysext" => app.has_system_extension = v == "1"
+            "incomplete" => app.code_incomplete = v == "1"
+            "group" => if v != "" { app.app_groups.push(v) }
+            "extra" => if v != "" { app.extra_ids.push(v) }
+            "nested" => if v != "" { app.nested_names.push(v) }
+            _ => {}
+        }
+    }
+    let lower_id = std.text.ascii_lower_str(app.bundle_id)
+    app.is_apple = lower_id.starts_with("com.apple.")
+    if app.is_immutable || app.has_system_extension || requires_official_uninstaller_id(lower_id) {
+        app.needs_official_uninstaller = true
+    }
+    app
+}
+
+priv fn requires_official_uninstaller_id(lower_id: str) -> bool {
+    for prefix in [
+        "com.fortinet."
+        "com.adobe."
+        "com.microsoft.wdav"
+        "com.crowdstrike."
+        "com.sentinelone."
+        "com.cisco."
+        "com.paloaltonetworks."
+        "com.bitdefender."
+        "com.malwarebytes."
+        "com.sophos."
+        "com.mcafee."
+        "com.norton."
+        "com.kaspersky."
+    ] {
+        if lower_id.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// Componentes que muchas apps incrustan: su identificador no atribuye archivos a nadie (M1).
+priv fn is_shared_component_id(lower_id: str) -> bool {
+    for prefix in [
+        "org.sparkle-project."
+        "com.microsoft.errorreporting"
+        "com.microsoft.autoupdate"
+        "com.github.electron"
+        "org.chromium."
+        "com.google.keystone"
+        "com.apple."
+    ] {
+        if lower_id.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// Regla del `bundle ID` instalado más largo: coincide si es igual o empieza por `<id>.`.
+/// Un identificador sin puntos solo coincide de forma exacta (A6).
+pub fn best_matching_bundle_id(entry_name: str, all_ids_lower: Vec<str>) -> Option<str> {
+    let entry = std.text.ascii_lower_str(entry_name)
+    if entry == "" || entry.starts_with("com.apple.") || entry.starts_with("group.com.apple.") || entry.contains(".com.apple.") {
+        return .None
+    }
+    let best = ""
+    for id in all_ids_lower {
+        if id == "" { continue }
+        let matched = entry == id || (id.contains(".") && entry.starts_with("$id."))
+        if matched && id.len() > best.len() {
+            best = id.clone()
+        }
+    }
+    if best == "" { .None } else { .Some(best) }
+}
+
+priv fn is_hex_token(s: str) -> bool {
+    if s.len() < 12 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Sufijos que solo produce la propia app (preferencias, actualizador, cookies, estado guardado).
+priv fn is_known_suffix(suffix: str, by_host: bool) -> bool {
+    match suffix {
+        "" | ".plist" | ".shipit" | ".binarycookies" | ".savedstate" => true
+        _ => {
+            if !by_host || !suffix.ends_with(".plist") { return false }
+            let rest = if suffix.starts_with(".shipit.") { suffix[7..suffix.len()].clone() } else { suffix.clone() }
+            rest.len() > 7 && rest.starts_with(".") && is_hex_token(rest[1..rest.len() - 6])
+        }
+    }
+}
+
+priv fn vendor_of(lower_id: str) -> str {
+    let parts = lower_id.split(".")
+    if parts.len() < 2 { lower_id.clone() } else { "${parts[0]}.${parts[1]}" }
+}
+
+struct Verdict {
+    confidence: MatchConfidence
+    selected: bool
+    reason: str
+}
+
+/// Decide si una coincidencia por identificador se marca por defecto.
+priv fn judge_id_match(entry_lower: str, id: str, app: InstalledApp, by_host: bool) -> Verdict {
+    let confidence: MatchConfidence = if entry_lower == id { .BundleIdExact } else { .BundleIdPrefix }
+    if !id.contains(".") {
+        return Verdict { confidence, selected: false, reason: "El identificador de la app es demasiado corto para asegurar que es suyo — revísalo" }
+    }
+    let main = std.text.ascii_lower_str(app.bundle_id)
+    let team = std.text.ascii_lower_str(app.team_id)
+    // El prefijo del equipo firmante (`TEAM.com.x`) no cambia de qué desarrollador es.
+    let bare = if team != "" && id.starts_with("$team.") { id[team.len() + 1..id.len()].clone() } else { id.clone() }
+    if bare != main && vendor_of(bare) != vendor_of(main) {
+        return Verdict { confidence, selected: false, reason: "Pertenece a un componente interno de otro desarrollador ($id) — revísalo" }
+    }
+    if !is_known_suffix(entry_lower[id.len()..entry_lower.len()], by_host) {
+        return Verdict { confidence, selected: false, reason: "Empieza por el identificador de la app, pero podría ser de otro producto — revísalo" }
+    }
+    let reason = if confidence == .BundleIdExact {
+        "Coincide exactamente con el identificador de la app ($id)"
+    } else {
+        "Coincide con el identificador de la app ($id)"
+    }
+    Verdict { confidence, selected: true, reason }
+}
+
+/// Comprueba si un nombre es demasiado genérico para emparejar solo por nombre.
+pub fn is_generic_app_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name.trim())
+    if lower.len() < 4 { return true }
+    match lower {
+        "mail" | "notes" | "music" | "photos" | "books" | "news" | "clock" | "files" |
+        "tools" | "utils" | "utilities" | "helper" | "agent" | "client" | "desktop" |
+        "viewer" | "player" | "editor" | "studio" | "server" | "manager" | "updater" |
+        "installer" | "launcher" | "system" | "library" | "shared" | "common" | "uninstall" |
+        "apple" | "macos" | "finder" | "safari" | "calendar" | "messages" | "home" => true
+        _ => false
+    }
+}
+
+/// Carpetas raíz del descubrimiento (inyectables en las pruebas).
+pub struct DiscoveryRoots {
+    pub home: str
+    pub app_dirs: Vec<str>
+    pub system_library: str
+    pub has_fda: bool = true
+}
+
+pub fn DiscoveryRoots.standard(home_raw: str, has_fda: bool) -> DiscoveryRoots {
+    let home = normalize_home(home_raw)
+    let app_dirs: Vec<str> = ["/Applications"]
+    if home != "" { app_dirs.push("$home/Applications") }
+    DiscoveryRoots { home, app_dirs, system_library: "/Library", has_fda }
+}
+
+/// Descubre las apps de este Mac, sus restos y su estado. Solo lectura.
+pub fn discover_installed_apps(home_raw: str, d: Option<view Disk>) -> Vec<InstalledApp> needs { std.sys.Fs, std.os.Libc, MacOs } {
+    let roots = DiscoveryRoots.standard(home_raw, has_full_disk_access())
+    discover_apps_in(roots, running_apps_info(), d)
+}
+
+struct Ownership {
+    owner: std.Map<str, u64> = std.Map.new()
+    ambiguous: std.Set<str> = std.Set.new()
+    ids: Vec<str> = []
+    group_owners: std.Map<str, u64> = std.Map.new()
+    groups_complete: bool = true
+}
+
+priv fn Ownership.register(mut o: Ownership, id: str, idx: u64) {
+    if o.owner.lookup(id) is .Some(prev) {
+        if prev != idx { let _ = o.ambiguous.insert(id.clone()) }
+    } else {
+        o.owner.insert(id.clone(), idx)
+        o.ids.push(id.clone())
+    }
+}
+
+/// Dueño único de `entry`; `.None` si el identificador ganador es ambiguo o la app no admite restos.
+priv fn Ownership.resolve(o: Ownership, entry: str, apps: Vec<InstalledApp>) -> Option<(u64, str)> {
+    let .Some(id) = best_matching_bundle_id(entry, o.ids) else { return .None }
+    if o.ambiguous.contains(id) { return .None }
+    let .Some(idx) = o.owner.lookup(id) else { return .None }
+    if !apps[idx].can_have_related() { return .None }
+    .Some((idx, id))
+}
+
+pub fn discover_apps_in(roots: DiscoveryRoots, running: RunningAppsInfo, d: Option<view Disk>) -> Vec<InstalledApp> needs { std.sys.Fs, std.os.Libc, MacOs } {
+    let notes: Vec<str> = []
+    let app_paths: Vec<str> = []
+    for dir in roots.app_dirs {
+        collect_app_bundles(dir, 0, mut app_paths, mut notes)
+    }
+
+    let own = Ownership {}
+    if !notes.is_empty() { own.groups_complete = false }
+
+    let apps: Vec<InstalledApp> = []
+    for p in app_paths {
+        if inspect_app_bundle_raw(p) is .Some((raw, truncated)) {
+            let app = parse_bundle_raw(p, raw)
+            if truncated { app.code_incomplete = true }
+            if app.code_incomplete {
+                own.groups_complete = false
+                add_note(mut notes, "No se pudo leer toda la firma de «${app.name}»: los grupos de datos se tratan como compartidos.")
+            }
+            apps.push(move app)
+        } else {
+            own.groups_complete = false
+            add_note(mut notes, "No se pudo inspeccionar «${last_path_segment(p)}»: los grupos de datos se tratan como compartidos.")
+        }
+    }
+
+    // Un enlace a una app que ya está en la lista no es una segunda copia.
+    let real_bundles: std.Set<str> = std.Set.new()
+    for a in apps {
+        if !a.is_symlink { let _ = real_bundles.insert(std.text.ascii_lower_str(a.real_path)) }
+    }
+
+    // Primero todos los identificadores principales, después los internos (C1).
+    let id_counts: std.Map<str, u64> = std.Map.new()
+    let counted: Vec<u64> = []
+    for idx in 0..apps.len() {
+        if apps[idx].is_symlink && real_bundles.contains(std.text.ascii_lower_str(apps[idx].real_path)) { continue }
+        counted.push(idx)
+        let lower_id = std.text.ascii_lower_str(apps[idx].bundle_id)
+        if lower_id == "" { continue }
+        id_counts.insert(lower_id.clone(), (id_counts.get(lower_id) ?? 0) + 1)
+        own.register(lower_id, idx)
+    }
+    for idx in counted {
+        let lower_id = std.text.ascii_lower_str(apps[idx].bundle_id)
+        for eid in apps[idx].extra_ids {
+            let le = std.text.ascii_lower_str(eid)
+            if !is_shared_component_id(le) { own.register(le, idx) }
+        }
+        let team = std.text.ascii_lower_str(apps[idx].team_id)
+        if team != "" && lower_id != "" { own.register("$team.$lower_id", idx) }
+        let seen: std.Set<str> = std.Set.new()
+        for g in apps[idx].app_groups {
+            let lg = std.text.ascii_lower_str(g)
+            if seen.insert(lg.clone()) {
+                own.group_owners.insert(lg.clone(), (own.group_owners.get(lg) ?? 0) + 1)
+            }
+        }
+    }
+    for idx in 0..apps.len() {
+        let lower_id = std.text.ascii_lower_str(apps[idx].bundle_id)
+        if (id_counts.get(lower_id) ?? 0) > 1 { apps[idx].has_duplicate_id = true }
+        if own.ambiguous.contains(lower_id) && !apps[idx].has_duplicate_id { apps[idx].has_shared_id = true }
+    }
+
+    for idx in 0..apps.len() {
+        apps[idx].running_unknown = running.truncated
+        if !apps[idx].is_symlink { apps[idx].app_bytes = measure_path_bytes(apps[idx].path, d) }
+    }
+
+    let home = roots.home.clone()
+    let notes_before_user = notes.len()
+    if home != "" {
+        let lib = "$home/Library"
+        let user_dirs: Vec<(str, AppItemRole)> = [
+            ("$lib/Caches", .Cache)
+            ("$lib/Logs", .Cache)
+            ("$lib/Saved Application State", .Cache)
+            ("$lib/HTTPStorages", .Cache)
+            ("$lib/WebKit", .Cache)
+            ("$lib/Cookies", .Cache)
+            ("$lib/Preferences", .SettingsAndData)
+            ("$lib/Preferences/ByHost", .SettingsAndData)
+            ("$lib/Application Support", .SettingsAndData)
+            ("$lib/Containers", .SettingsAndData)
+            ("$lib/Application Scripts", .SettingsAndData)
+        ]
+        // Primero los grupos de la firma: un grupo exclusivo manda sobre la coincidencia por nombre.
+        for dir in ["$lib/Group Containers", "$lib/Application Scripts"] {
+            let entries = list_checked(dir, roots, mut notes)
+            match_groups(dir, entries, own, mut apps, d)
+        }
+        for (dir, role) in user_dirs {
+            let entries = list_checked(dir, roots, mut notes)
+            match_library_dir(dir, entries, role, false, own, mut apps, d)
+        }
+        let agents = "$lib/LaunchAgents"
+        let entries = list_checked(agents, roots, mut notes)
+        match_launch_agents(agents, entries, false, own, mut apps, d)
+        match_vendor_rules(home, mut apps, d)
+        match_name_only_dirs(roots, mut apps, mut notes, d)
+    }
+
+    let data_incomplete = home == "" || !roots.has_fda || notes.len() > notes_before_user
+
+    // Con los agentes ya emparejados: un ayudante suyo en marcha no hace que la app «esté abierta».
+    for idx in 0..apps.len() {
+        let agents = agent_processes(apps[idx])
+        apps[idx].is_running = app_is_running(apps[idx], without_agent_processes(apps[idx], running, agents))
+    }
+
+    // Inspección de solo lectura de /Library (siempre desmarcado: requiere administrador).
+    let sys = roots.system_library.clone()
+    let sys_dirs: Vec<(str, AppItemRole)> = [
+        ("$sys/Caches", .Cache)
+        ("$sys/Application Support", .SettingsAndData)
+        ("$sys/Preferences", .SettingsAndData)
+        ("$sys/PrivilegedHelperTools", .LaunchAgent)
+    ]
+    for (dir, role) in sys_dirs {
+        let entries = list_checked(dir, roots, mut notes)
+        match_library_dir(dir, entries, role, true, own, mut apps, d)
+    }
+    for dir in ["$sys/LaunchAgents", "$sys/LaunchDaemons"] {
+        let entries = list_checked(dir, roots, mut notes)
+        match_launch_agents(dir, entries, true, own, mut apps, d)
+    }
+
+    let hidden = link_uninstallers(mut apps)
+    let out: Vec<InstalledApp> = []
+    for idx in 0..apps.len() {
+        if apps[idx].is_hidden() || hidden.contains(idx) { continue }
+        let app = apps[idx].clone()
+        app.inspection_notes = notes.clone()
+        app.data_incomplete = data_incomplete
+        for i in 0..app.related.len() {
+            if app.related[i].needs_admin {
+                app.related[i].selected = false
+                if !app.related[i].reason.starts_with("Servicio del sistema") {
+                    app.related[i].reason = "Está en la carpeta del sistema (requiere administrador). ${app.related[i].reason}"
+                }
+            }
+            if app.is_wrapped {
+                app.related[i].selected = false
+                app.related[i].reason = "App de iPhone o iPad: sus datos aún no se pueden atribuir con seguridad — revísalo"
+            }
+        }
+        out.push(move app)
+    }
+    sort_apps(mut out)
+    out
+}
+
+/// Ordena de mayor a menor tamaño marcado (desempate por nombre), y los restos igual.
+pub fn sort_apps(mut apps: Vec<InstalledApp>) {
+    for idx in 0..apps.len() {
+        let rel = std.mem.replace(mut apps[idx].related, [])
+        rel.sort_by { (a: AppRelatedFile, b: AppRelatedFile) -> Ordering => (b.bytes ?? 0).cmp(a.bytes ?? 0) }
+        apps[idx].related = move rel
+    }
+    apps.sort_by { (a: InstalledApp, b: InstalledApp) -> Ordering =>
+        match b.total_bytes().cmp(a.total_bytes()) {
+            .Equal => std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name))
+            other => other
+        }
+    }
+}
+
+/// Rellena los tamaños con el árbol ya escaneado (A1).
+pub fn apply_disk_sizes(mut apps: Vec<InstalledApp>, d: Disk) {
+    for idx in 0..apps.len() {
+        if !apps[idx].is_symlink {
+            if disk_size_of(d, apps[idx].path) is .Some(b) { apps[idx].app_bytes = .Some(b) }
+        }
+        for r in 0..apps[idx].related.len() {
+            if disk_size_of(d, apps[idx].related[r].path) is .Some(b) { apps[idx].related[r].bytes = .Some(b) }
+        }
+    }
+}
+
+priv fn disk_size_of(d: Disk, path: str) -> Option<u64> {
+    if d.cancelled { return .None }
+    let .Some(node) = d.find_by_usual_path(path) else { return .None }
+    let bytes = d.bytes(node)
+    // Una carpeta a la que no se pudo entrar aparece con 0 B: es desconocido, no vacío.
+    if bytes == 0 && d.flags(node) != 0 { return .None }
+    .Some(bytes)
+}
+
+/// Un proceso que arranca un agente de la persona y que se descargará al desinstalar.
+pub struct AgentProcess {
+    pub program: str
+    pub helper_id: str = ""
+}
+
+/// Los de los agentes marcados que MacSweep puede descargar.
+pub fn agent_processes(app: InstalledApp) -> Vec<AgentProcess> {
+    let out: Vec<AgentProcess> = []
+    for r in app.related {
+        if r.role == .LaunchAgent && r.selected && !r.needs_admin && r.launch_program != "" {
+            out.push(AgentProcess { program: r.launch_program.clone(), helper_id: r.launch_helper_id.clone() })
+        }
+    }
+    out
+}
+
+/// Paquete `.app` incrustado dentro de `app` que contiene `program`; `.None` si no hay ninguno.
+pub fn nested_helper_root(app: InstalledApp, program: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(program)
+    for base in [app.path.clone(), app.real_path.clone()] {
+        if base == "" { continue }
+        if !low.starts_with("${std.text.ascii_lower_str(base)}/") { continue }
+        let rest = low[base.len() + 1..low.len()].clone()
+        let segs = rest.split("/")
+        let len = base.len()
+        let found: u64 = 0
+        for seg in segs {
+            len += 1 + seg.len()
+            if seg.ends_with(".app") { found = len }
+        }
+        if found > 0 && found < program.len() { return .Some(program[0..found].clone()) }
+    }
+    .None
+}
+
+priv fn helper_identity(app: InstalledApp, program: str) -> str needs { MacOs } {
+    let .Some(root) = nested_helper_root(app, program) else { return "" }
+    let .Some(ident) = bundle_identity(root) else { return "" }
+    ident.id.clone()
+}
+
+/// Quita de lo que está abierto solo lo que es de esos agentes: su ejecutable y, si es una app
+/// auxiliar incrustada, ese paquete y su identificador. La app principal y cualquier otro
+/// proceso siguen contando.
+pub fn without_agent_processes(app: InstalledApp, info: RunningAppsInfo, agents: Vec<AgentProcess>) -> RunningAppsInfo {
+    let paths: Vec<str> = []
+    for p in info.paths {
+        let low = std.text.ascii_lower_str(p)
+        let agent = false
+        for a in agents {
+            if a.program == "" { continue }
+            if std.text.ascii_lower_str(a.program) == low { agent = true }
+            if nested_helper_root(app, a.program) is .Some(root) {
+                if std.text.ascii_lower_str(root) == low { agent = true }
+            }
+        }
+        if !agent { paths.push(p.clone()) }
+    }
+    let ids = info.bundle_ids.clone()
+    let main = std.text.ascii_lower_str(app.bundle_id)
+    for a in agents {
+        let helper = std.text.ascii_lower_str(a.helper_id)
+        if helper != "" && helper != main && nested_helper_root(app, a.program) is .Some(_) {
+            let _ = ids.remove(helper)
+        }
+    }
+    RunningAppsInfo { bundle_ids: move ids, paths: move paths, truncated: info.truncated }
+}
+
+/// ¿Está abierta la app o algún proceso que corre desde dentro de ella? (A2).
+/// La Fase 4 debe repetir esta comprobación justo antes de mover.
+pub fn app_is_running(app: InstalledApp, info: RunningAppsInfo) -> bool {
+    let lower_id = std.text.ascii_lower_str(app.bundle_id)
+    if lower_id != "" && info.bundle_ids.contains(lower_id) { return true }
+    for eid in app.extra_ids {
+        let le = std.text.ascii_lower_str(eid)
+        if !is_shared_component_id(le) && info.bundle_ids.contains(le) { return true }
+    }
+    for running in info.paths {
+        let low = std.text.ascii_lower_str(running)
+        for base in [app.path.clone(), app.real_path.clone()] {
+            if base == "" { continue }
+            let b = std.text.ascii_lower_str(base)
+            if low == b || low.starts_with("$b/") { return true }
+        }
+    }
+    false
+}
+
+priv fn last_path_segment(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn add_note(mut notes: Vec<str>, note: str) {
+    if !notes.contains(note) { notes.push(note.clone()) }
+}
+
+priv fn collect_app_bundles(dir: str, depth: u64, mut out: Vec<str>, mut notes: Vec<str>) needs { std.sys.Fs } {
+    if depth > 1 { return }
+    let note = "No se pudo listar «$dir»: puede haber apps sin contar."
+    let present = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => { add_note(mut notes, note); return } }
+    if !present { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { add_note(mut notes, note); return } }
+    for e in entries {
+        let name = e.name
+        if name == "" || name.starts_with(".") { continue }
+        let full = "$dir/$name"
+        if std.text.ascii_lower_str(name).ends_with(".app") {
+            out.push(full)
+        } else if depth == 0 && e.kind == .Dir {
+            collect_app_bundles(full, depth + 1, mut out, mut notes)
+        }
+    }
+}
+
+/// Lista una carpeta de Biblioteca; lo que no se puede leer queda anotado como incompleto (M3).
+priv fn list_checked(dir: str, roots: DiscoveryRoots, mut notes: Vec<str>) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    if !roots.has_fda && is_tcc_gated_path(dir, roots.home) {
+        add_note(mut notes, "Sin Acceso total al disco no se revisan los contenedores ni otras carpetas protegidas.")
+        return []
+    }
+    let note = "No se pudo leer «$dir»: puede haber restos sin mostrar."
+    let present = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => { add_note(mut notes, note); return [] } }
+    if !present { return [] }
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { add_note(mut notes, note); [] } }
+}
+
+priv fn measure_path_bytes(path: str, d: Option<view Disk>) -> Option<u64> needs { std.os.Libc } {
+    if d is .Some(disk) {
+        if disk_size_of(disk, path) is .Some(b) { return .Some(b) }
+    }
+    let st = std.sys.zero_stat()
+    if std.os.lstat_code(path, mut st) != 0 { return .None }
+    if (std.sys.stat_mode(st) & 0xF000) == 0x8000 {
+        return .Some(std.num.max(std.sys.stat_blocks(st), 0).to_u64() * 512)
+    }
+    .None
+}
+
+priv fn app_already_has_path(app: InstalledApp, path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    for r in app.related {
+        if std.text.ascii_lower_str(r.path) == lower { return true }
+    }
+    false
+}
+
+priv fn app_declares_group(app: InstalledApp, lower_group: str) -> bool {
+    for g in app.app_groups {
+        if std.text.ascii_lower_str(g) == lower_group { return true }
+    }
+    false
+}
+
+priv fn match_library_dir(
+    dir: str,
+    entries: Vec<std.sys.DirEntry>,
+    role: AppItemRole,
+    needs_admin: bool,
+    own: Ownership,
+    mut apps: Vec<InstalledApp>,
+    d: Option<view Disk>,
+) needs { std.os.Libc } {
+    let by_host = dir.ends_with("/ByHost")
+    for e in entries {
+        let name = e.name
+        if name == "" || name.starts_with(".") { continue }
+        let .Some((app_idx, id)) = own.resolve(name, apps) else { continue }
+        let lower = std.text.ascii_lower_str(name)
+        // Un grupo declarado por otra app (o por varias) no se atribuye por su nombre.
+        let declared_by = own.group_owners.get(lower) ?? 0
+        if declared_by > 1 || (declared_by == 1 && !app_declares_group(apps[app_idx], lower)) { continue }
+        let full = "$dir/$name"
+        if app_already_has_path(apps[app_idx], full) { continue }
+        let v = judge_id_match(lower, id, apps[app_idx], by_host)
+        let selected = v.selected && (declared_by == 0 || own.groups_complete)
+        apps[app_idx].related.push(AppRelatedFile {
+            path: full.clone()
+            is_dir: e.kind == .Dir
+            bytes: measure_path_bytes(full, d)
+            role
+            confidence: v.confidence
+            reason: v.reason.clone()
+            selected
+            needs_admin
+        })
+    }
+}
+
+/// `Group Containers` y `Application Scripts` de grupos declarados en la firma (C2).
+priv fn match_groups(
+    dir: str,
+    entries: Vec<std.sys.DirEntry>,
+    own: Ownership,
+    mut apps: Vec<InstalledApp>,
+    d: Option<view Disk>,
+) needs { std.os.Libc } {
+    let by_lower: std.Map<str, (str, bool)> = std.Map.new()
+    for e in entries {
+        by_lower.insert(std.text.ascii_lower_str(e.name), (e.name.clone(), e.kind == .Dir))
+    }
+    for idx in 0..apps.len() {
+        if !apps[idx].can_have_related() { continue }
+        // Carpetas con el equipo y el identificador de la app que ninguna firma declara (M1).
+        let team = std.text.ascii_lower_str(apps[idx].team_id)
+        if team != "" && dir.ends_with("/Group Containers") {
+            let prefix = "$team.${std.text.ascii_lower_str(apps[idx].bundle_id)}."
+            for e in entries {
+                let lower = std.text.ascii_lower_str(e.name)
+                if !lower.starts_with(prefix) || own.group_owners.contains(lower) { continue }
+                let full = "$dir/${e.name}"
+                apps[idx].related.push(AppRelatedFile {
+                    path: full.clone()
+                    is_dir: e.kind == .Dir
+                    bytes: measure_path_bytes(full, d)
+                    role: .SettingsAndData
+                    confidence: .BundleIdPrefix
+                    reason: "Lleva el equipo y el identificador de la app, pero su firma no lo declara — revísalo"
+                })
+            }
+        }
+        for g in apps[idx].app_groups {
+            let lg = std.text.ascii_lower_str(g)
+            if lg.starts_with("group.com.apple.") || lg.contains(".com.apple.") || lg.starts_with("com.apple.") { continue }
+            let .Some((actual_name, is_dir)) = by_lower.lookup(lg) else { continue }
+            if (own.group_owners.get(lg) ?? 0) > 1 {
+                if !apps[idx].shared_groups_skipped.contains(g) { apps[idx].shared_groups_skipped.push(g.clone()) }
+                continue
+            }
+            let full = "$dir/$actual_name"
+            if app_already_has_path(apps[idx], full) { continue }
+            let reason = if own.groups_complete {
+                "Grupo declarado en la firma de esta app (exclusivo)"
+            } else {
+                "Grupo de esta app, pero no se pudo comprobar que ninguna otra lo use — revísalo"
+            }
+            apps[idx].related.push(AppRelatedFile {
+                path: full.clone()
+                is_dir
+                bytes: measure_path_bytes(full, d)
+                role: .SettingsAndData
+                confidence: .AppGroup
+                reason
+                selected: own.groups_complete
+            })
+        }
+    }
+}
+
+struct LaunchMeta {
+    label: str = ""
+    program: str = ""
+    args: Vec<str> = []
+}
+
+priv fn parse_launch_agent_meta(raw: str) -> LaunchMeta {
+    let m = LaunchMeta {}
+    for line in raw.lines() {
+        if line.starts_with("label=") { m.label = line[6..line.len()].clone() }
+        else if line.starts_with("program=") { m.program = line[8..line.len()].clone() }
+        else if line.starts_with("arg=") { m.args.push(line[4..line.len()].clone()) }
+    }
+    m
+}
+
+/// Apps cuyo paquete aparece en `token` (como ruta, o dentro de una orden de shell).
+priv fn apps_referenced(token: str, shell: bool, apps: Vec<InstalledApp>, mut out: Vec<u64>) {
+    let low = std.text.ascii_lower_str(token)
+    for idx in 0..apps.len() {
+        for base in [apps[idx].path.clone(), apps[idx].real_path.clone()] {
+            if base == "" { continue }
+            let b = std.text.ascii_lower_str(base)
+            if low == b || low.starts_with("$b/") || (shell && low.contains("$b/")) {
+                if !out.contains(idx) { out.push(idx) }
+            }
+        }
+    }
+}
+
+priv fn is_launcher(program: str) -> bool {
+    match program {
+        "/usr/bin/open" | "/bin/sh" | "/bin/bash" | "/bin/zsh" | "/usr/bin/env" => true
+        _ => false
+    }
+}
+
+/// Apps que el agente ejecuta de verdad (A5): el ejecutable, o el destino de `open` / del shell.
+priv fn executed_apps(meta: LaunchMeta, apps: Vec<InstalledApp>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !is_launcher(meta.program) {
+        apps_referenced(meta.program, false, apps, mut out)
+        return out
+    }
+    let opens = meta.program == "/usr/bin/open"
+    for i in 0..meta.args.len() {
+        apps_referenced(meta.args[i], !opens, apps, mut out)
+        if opens && i + 1 < meta.args.len() && (meta.args[i] == "-b" || meta.args[i] == "-a") {
+            let next = std.text.ascii_lower_str(meta.args[i + 1])
+            for idx in 0..apps.len() {
+                let key = if meta.args[i] == "-b" { apps[idx].bundle_id.clone() } else { apps[idx].name.clone() }
+                if std.text.ascii_lower_str(key) == next && !out.contains(idx) { out.push(idx) }
+            }
+        }
+    }
+    out
+}
+
+priv fn match_launch_agents(
+    dir: str,
+    entries: Vec<std.sys.DirEntry>,
+    needs_admin: bool,
+    own: Ownership,
+    mut apps: Vec<InstalledApp>,
+    d: Option<view Disk>,
+) needs { std.os.Libc, MacOs } {
+    for e in entries {
+        let name = e.name
+        let lower_name = std.text.ascii_lower_str(name)
+        if !lower_name.ends_with(".plist") { continue }
+        let full = "$dir/$name"
+        let raw = read_launch_agent_raw(full)
+        let readable = raw.is_some()
+        let meta = parse_launch_agent_meta(raw ?? "")
+        let label_owner: Option<(u64, str)> = if meta.label != "" { own.resolve(meta.label, apps) } else { .None }
+        let by_label = if label_owner is .Some(_) { label_owner } else { own.resolve(name, apps) }
+
+        let executed = executed_apps(meta, apps)
+        let target: u64 = 0
+        let selected = false
+        let reason = ""
+        if !executed.is_empty() {
+            // Ejecuta una o varias apps instaladas: nunca se atribuye por etiqueta a una distinta.
+            target = executed[0]
+            if !apps[target].can_have_related() { continue }
+            let other_label = if by_label is .Some((i, _)) { i != target } else { false }
+            selected = executed.len() == 1 && !other_label
+            reason = if executed.len() > 1 {
+                "Ejecuta varias aplicaciones — revísalo"
+            } else if other_label {
+                "Ejecuta esta app, pero su etiqueta corresponde a otra (${meta.label}) — revísalo"
+            } else {
+                "Agente de arranque que ejecuta esta app (${if meta.label != "" { meta.label.clone() } else { name.clone() }})"
+            }
+        } else {
+            let .Some((idx, _)) = by_label else { continue }
+            target = idx
+            let what = if meta.args.is_empty() { meta.program.clone() } else { "${meta.program} ${std.text.join(meta.args, " ")}" }
+            reason = if !readable {
+                "No se pudo leer el archivo para saber qué ejecuta — revísalo"
+            } else if meta.program == "" {
+                "Coincide con el identificador, pero no indica qué ejecuta — revísalo"
+            } else {
+                "Coincide con el identificador, pero ejecuta algo fuera de la app: $what — revísalo"
+            }
+        }
+        if app_already_has_path(apps[target], full) { continue }
+        if needs_admin {
+            reason = "Servicio del sistema (requiere administrador o desinstalador oficial). $reason"
+        }
+        let confidence: MatchConfidence = if std.text.ascii_lower_str(meta.label) == std.text.ascii_lower_str(apps[target].bundle_id) { .BundleIdExact } else { .BundleIdPrefix }
+        apps[target].related.push(AppRelatedFile {
+            path: full.clone()
+            is_dir: false
+            bytes: measure_path_bytes(full, d)
+            role: .LaunchAgent
+            confidence
+            reason
+            selected: selected && !needs_admin
+            needs_admin
+            launch_label: meta.label.clone()
+            launch_program: meta.program.clone()
+            launch_helper_id: helper_identity(apps[target], meta.program)
+        })
+    }
+}
+
+priv fn claimed_by_any(apps: Vec<InstalledApp>, path: str) -> bool {
+    for idx in 0..apps.len() {
+        if app_already_has_path(apps[idx], path) { return true }
+    }
+    false
+}
+
+/// Tabla corta de carpetas de fabricante verificadas por ruta exacta.
+priv fn match_vendor_rules(home: str, mut apps: Vec<InstalledApp>, d: Option<view Disk>) needs { std.sys.Fs, std.os.Libc } {
+    let as_dir = "$home/Library/Application Support"
+    let ca_dir = "$home/Library/Caches"
+    for idx in 0..apps.len() {
+        if !apps[idx].can_have_related() || apps[idx].has_shared_id { continue }
+        let lid = std.text.ascii_lower_str(apps[idx].bundle_id)
+        let extras: Vec<(str, AppItemRole)> = match lid {
+            "com.google.chrome" => [("$as_dir/Google/Chrome", .SettingsAndData), ("$ca_dir/Google/Chrome", .Cache)]
+            "org.mozilla.firefox" => [("$as_dir/Firefox", .SettingsAndData), ("$ca_dir/Firefox", .Cache)]
+            "com.brave.browser" => [("$as_dir/BraveSoftware/Brave-Browser", .SettingsAndData), ("$ca_dir/BraveSoftware/Brave-Browser", .Cache)]
+            "com.microsoft.edgemac" => [("$as_dir/Microsoft Edge", .SettingsAndData), ("$ca_dir/Microsoft Edge", .Cache)]
+            "com.microsoft.vscode" => [("$as_dir/Code", .SettingsAndData)]
+            "md.obsidian" => [("$as_dir/obsidian", .SettingsAndData)]
+            "com.tinyspeck.slackmacgap" => [("$as_dir/Slack", .SettingsAndData)]
+            "com.hnc.discord" => [("$as_dir/discord", .SettingsAndData)]
+            "com.spotify.client" => [("$as_dir/Spotify", .SettingsAndData)]
+            "com.figma.desktop" => [("$as_dir/Figma", .SettingsAndData)]
+            "com.todesktop.230313mzl4w4u92" => [("$as_dir/Cursor", .SettingsAndData)]
+            "company.thebrowser.browser" => [("$as_dir/Arc", .SettingsAndData)]
+            _ => []
+        }
+        // Otras ediciones de Firefox usan la misma carpeta de perfiles.
+        let shared_folder = lid == "org.mozilla.firefox" && has_other_with_prefix(apps, idx, "org.mozilla.")
+        for (p, role) in extras {
+            if (std.sys.Fs.exists(p) ?? false) && !claimed_by_any(apps, p) {
+                apps[idx].related.push(AppRelatedFile {
+                    path: p.clone()
+                    is_dir: true
+                    bytes: measure_path_bytes(p, d)
+                    role
+                    confidence: .VendorRule
+                    reason: if shared_folder { "Carpeta que comparten varias ediciones de Firefox instaladas — revísalo" } else { "Carpeta oficial conocida de esta aplicación" }
+                    selected: !shared_folder
+                })
+            }
+        }
+    }
+}
+
+priv fn has_other_with_prefix(apps: Vec<InstalledApp>, me: u64, prefix: str) -> bool {
+    for i in 0..apps.len() {
+        if i != me && std.text.ascii_lower_str(apps[i].bundle_id).starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// Nombres bajo los que una app puede guardar datos: el suyo y el de sus apps internas homónimas.
+priv fn candidate_names(app: InstalledApp) -> Vec<str> {
+    let own = std.text.ascii_lower_str(app.name)
+    let out: Vec<str> = [own.clone()]
+    for n in app.nested_names {
+        let ln = std.text.ascii_lower_str(n)
+        if ln.starts_with("$own ") && !out.contains(ln) { out.push(ln) }
+    }
+    out
+}
+
+/// Coincidencia solo por nombre exacto en carpetas acotadas. Siempre desmarcada.
+priv fn match_name_only_dirs(roots: DiscoveryRoots, mut apps: Vec<InstalledApp>, mut notes: Vec<str>, d: Option<view Disk>) needs { std.sys.Fs, std.os.Libc } {
+    let home = roots.home.clone()
+    let name_counts: std.Map<str, u64> = std.Map.new()
+    let dup_names: std.Set<str> = std.Set.new()
+    for idx in 0..apps.len() {
+        for n in candidate_names(apps[idx]) {
+            name_counts.insert(n.clone(), (name_counts.get(n) ?? 0) + 1)
+            if apps[idx].has_duplicate_id { let _ = dup_names.insert(n.clone()) }
+        }
+    }
+    let dirs: Vec<(str, AppItemRole)> = [
+        ("$home/Library/Application Support", .SettingsAndData)
+        ("$home/Library/Caches", .Cache)
+        ("$home/Library/Logs", .Cache)
+    ]
+    for (dir, role) in dirs {
+        let entries = list_checked(dir, roots, mut notes)
+        let by_lower: std.Map<str, (str, bool)> = std.Map.new()
+        for e in entries {
+            by_lower.insert(std.text.ascii_lower_str(e.name), (e.name.clone(), e.kind == .Dir))
+        }
+        // Lo que ya tiene dueño por identificador o regla no se vuelve a proponer por nombre.
+        let claimed: std.Set<str> = std.Set.new()
+        for idx in 0..apps.len() {
+            for r in apps[idx].related { let _ = claimed.insert(std.text.ascii_lower_str(r.path)) }
+        }
+        for idx in 0..apps.len() {
+            if !apps[idx].can_have_related() { continue }
+            for ln in candidate_names(apps[idx]) {
+                if is_generic_app_name(ln) || dup_names.contains(ln) { continue }
+                let .Some((actual_name, is_dir)) = by_lower.lookup(ln) else { continue }
+                let full = "$dir/$actual_name"
+                if claimed.contains(std.text.ascii_lower_str(full)) || app_already_has_path(apps[idx], full) { continue }
+                let repeated = (name_counts.get(ln) ?? 0) > 1
+                apps[idx].related.push(AppRelatedFile {
+                    path: full.clone()
+                    is_dir
+                    bytes: measure_path_bytes(full, d)
+                    role
+                    confidence: .NameOnly
+                    reason: if repeated { "Otra app instalada tiene el mismo nombre: puede ser suya — revísalo" } else { "Coincide solo por nombre — revísalo antes de marcar" }
+                })
+            }
+        }
+    }
+}
+
+/// Identidades de las apps instaladas sin inspeccionar firmas (nombres y copias repetidas).
+/// El segundo valor es `false` si alguna carpeta de aplicaciones no se pudo listar.
+pub fn list_app_identities(app_dirs: Vec<str>) -> (Vec<BundleIdentity>, bool) needs { std.sys.Fs, MacOs } {
+    let out: Vec<BundleIdentity> = []
+    let complete = true
+    for dir in app_dirs {
+        let notes: Vec<str> = []
+        let paths: Vec<str> = []
+        collect_app_bundles(dir, 0, mut paths, mut notes)
+        if notes.contains("No se pudo listar «$dir»: puede haber apps sin contar.") { complete = false }
+        for p in paths {
+            if bundle_identity(p) is .Some(ident) { out.push(move ident) }
+        }
+    }
+    (out, complete)
+}
+
+@derive(Copy, Eq)
+pub enum CopyCheck {
+    Alone
+    Copied
+    Unknown
+}
+
+/// ¿Hay ahora otro paquete con el mismo identificador en las carpetas de aplicaciones?
+/// Un enlace a la propia app no es otra copia.
+pub fn check_other_copy(app: InstalledApp, app_dirs: Vec<str>) -> CopyCheck needs { std.sys.Fs, MacOs } {
+    let (found, complete) = list_app_identities(app_dirs)
+    let id = std.text.ascii_lower_str(app.bundle_id)
+    let mine = std.text.ascii_lower_str(if app.real_path != "" { app.real_path } else { app.path })
+    let own_path = std.text.ascii_lower_str(app.path)
+    for other in found {
+        if std.text.ascii_lower_str(other.id) != id { continue }
+        if std.text.ascii_lower_str(other.path) == own_path || std.text.ascii_lower_str(other.real_path) == mine { continue }
+        return .Copied
+    }
+    if complete { .Alone } else { .Unknown }
+}
+
+/// Oculta el desinstalador de un fabricante y lo enlaza desde la app que lo necesita (A8).
+priv fn link_uninstallers(mut apps: Vec<InstalledApp>) -> std.Set<u64> {
+    let hidden: std.Set<u64> = std.Set.new()
+    for u in 0..apps.len() {
+        let uid = std.text.ascii_lower_str(apps[u].bundle_id)
+        let file = std.text.ascii_lower_str(last_path_segment(apps[u].path))
+        if !uid.contains("uninstall") && !file.contains("uninstall") { continue }
+        for idx in 0..apps.len() {
+            let id = std.text.ascii_lower_str(apps[idx].bundle_id)
+            if idx == u || id.contains("uninstall") || !apps[idx].needs_official_uninstaller { continue }
+            if vendor_of(id) != vendor_of(uid) { continue }
+            apps[idx].official_uninstaller_path = apps[u].path.clone()
+            let _ = hidden.insert(u)
+        }
+    }
+    hidden
+}

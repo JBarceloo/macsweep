@@ -1,0 +1,46 @@
+/// Contabilidad del volumen APFS e instantáneas locales de Time Machine (solo lectura).
+namespace macsweep
+
+@derive(Copy, Eq)
+pub struct VolumeAccount {
+    pub stats: VolumeStats = VolumeStats {}
+    pub scanned_total: u64 = 0
+    pub local_snapshots: u64 = 0
+}
+
+pub fn VolumeAccount.data_used(a: VolumeAccount) -> u64 {
+    a.stats.data_used
+}
+
+pub fn VolumeAccount.system_volumes_used(a: VolumeAccount) -> u64 {
+    a.stats.system_volumes_used()
+}
+
+/// Espacio del volumen Data que el escaneo no pudo atribuir a archivos visibles.
+/// Nunca inventa la causa: se presenta como "No hemos podido identificarlo".
+pub fn VolumeAccount.unexplained_data(a: VolumeAccount) -> u64 {
+    if a.stats.data_used > a.scanned_total { a.stats.data_used - a.scanned_total } else { 0 }
+}
+
+/// Sobreconteo visible si clones APFS parcialmente reescritos hacen que `scanned_total > data_used`.
+pub fn VolumeAccount.overcounted_data(a: VolumeAccount) -> u64 {
+    if a.scanned_total > a.stats.data_used { a.scanned_total - a.stats.data_used } else { 0 }
+}
+
+/// Cuenta instantáneas locales de Time Machine sin inventar tamaños en GB.
+pub fn count_local_snapshots() -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/tmutil")
+    std.sys.arg(mut cmd, "listlocalsnapshots")
+    std.sys.arg(mut cmd, "/")
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if !(out.status is .Code { code: 0 }) { return 0 }
+        let count: u64 = 0
+        for line in out.stdout.lines() {
+            if line.trim().starts_with("com.apple.TimeMachine.") { count += 1 }
+        }
+        count
+    } catch {
+        std.sys.IoError { .. } => 0
+    }
+}

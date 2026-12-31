@@ -1,0 +1,1000 @@
+/// Estado puro de MacSweep y protocolo de mensajes entre la UI (`ui.app.Runner`) y los workers.
+namespace macsweep
+
+@derive(Copy, Eq)
+pub enum WinId { Main }
+
+@derive(Copy, Eq)
+pub enum Section {
+    Overview
+    Explorer
+    Caches
+    Uninstaller
+    History
+}
+
+pub fn Section.label(s: Section) -> str {
+    match s {
+        .Overview => "Resumen"
+        .Explorer => "Explorador"
+        .Caches => "Limpieza"
+        .Uninstaller => "Desinstalar"
+        .History => "Historial"
+    }
+}
+
+pub fn Section.symbol(s: Section) -> str {
+    match s {
+        .Overview => "internaldrive"
+        .Explorer => "folder"
+        .Caches => "sparkles"
+        .Uninstaller => "trash"
+        .History => "clock.arrow.circlepath"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PermissionMode {
+    Undecided
+    FullAccess
+    PartialAccepted
+}
+
+@derive(Copy, Eq)
+pub enum ExplorerTab {
+    Folders
+    LargeFiles
+}
+
+@derive(Copy, Eq)
+pub enum LargeFileFilter {
+    All
+    Videos
+    Installers
+    Archives
+    Images
+    Other
+}
+
+pub fn LargeFileFilter.label(f: LargeFileFilter) -> str {
+    match f {
+        .All => "Todos"
+        .Videos => "Vídeos"
+        .Installers => "Instaladores"
+        .Archives => "Comprimidos"
+        .Images => "Imágenes"
+        .Other => "Otros"
+    }
+}
+
+pub fn file_matches_filter(name: str, filter: LargeFileFilter) -> bool {
+    if filter == .All { return true }
+    let lower = std.text.ascii_lower_str(name)
+    let is_video = lower.ends_with(".mp4") || lower.ends_with(".mov") || lower.ends_with(".mkv") || lower.ends_with(".avi") || lower.ends_with(".webm")
+    let is_inst = lower.ends_with(".dmg") || lower.ends_with(".pkg") || lower.ends_with(".iso")
+    let is_arch = lower.ends_with(".zip") || lower.ends_with(".tar") || lower.ends_with(".gz") || lower.ends_with(".tgz") || lower.ends_with(".7z") || lower.ends_with(".rar") || lower.ends_with(".xz")
+    let is_img = lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".heic") || lower.ends_with(".psd") || lower.ends_with(".raw") || lower.ends_with(".tiff")
+    match filter {
+        .All => true
+        .Videos => is_video
+        .Installers => is_inst
+        .Archives => is_arch
+        .Images => is_img
+        .Other => !is_video && !is_inst && !is_arch && !is_img
+    }
+}
+
+/// Lo que enseña el panel de actualización.
+pub enum UpdateUi {
+    Idle
+    Checking
+    UpToDate
+    Available(Manifest)
+    Downloading { received: u64, total: u64, version: str }
+    Ready(PreparedUpdate)
+    Installing(str)
+    Installed(str)
+    Failed(str)
+}
+
+pub enum TrashUiState {
+    Idle
+    Preparing
+    Confirming {
+        gen: u64
+        plan: Vec<PlannedItem>
+        safe_count: u64
+        safe_bytes: u64
+        review_count: u64
+        review_bytes: u64
+        skipped_running: Vec<str>
+    }
+    Moving
+    ConfirmingUninstall { gen: u64, plan: UninstallPlan }
+    InTrash(TrashReport)
+    Freed { bytes: u64 }
+}
+
+pub struct CacheTrashRequest {
+    pub node: u32
+    pub path: str
+    pub name: str
+    pub bytes: u64
+    pub group: str
+    pub reason: str
+    pub scan_dev: u64 = 0
+    pub scan_ino: u64 = 0
+}
+
+pub enum Job {
+    RefreshSystem
+    StartScan { gen: u64, root: str, home: str, partial: bool }
+    CancelScan
+    OpenFdaSettings
+    OpenTrash
+    Reveal(str)
+    PrepareCacheTrash { gen: u64, items: Vec<CacheTrashRequest> }
+    ExecuteCacheTrash { gen: u64, plan: Vec<PlannedItem> }
+    CheckTrashEmptied { moved: Vec<MovedRecord> }
+    LoadInstalledApps
+    PrepareUninstall { gen: u64, app: InstalledApp, mode: UninstallMode }
+    ExecuteUninstall { gen: u64, plan: UninstallPlan }
+    CloseApp(InstalledApp)
+    LoadHistory
+    CheckUpdate
+    DownloadUpdate { gen: u64, manifest: Manifest }
+    CancelUpdate
+    InstallUpdate(PreparedUpdate)
+    DiscardUpdate(PreparedUpdate)
+}
+
+pub enum Done {
+    SystemInfo {
+        theme: ui.tokens.Theme
+        has_fda: bool
+        volume: VolumeStats
+        snapshots: u64
+    }
+    ScanBatch { gen: u64, batch: Batch }
+    ScanFinished {
+        gen: u64
+        cancelled: bool
+        elapsed_ms: u64
+        snapshots: u64
+        volume: VolumeStats
+        has_fda: bool
+        running_apps: std.Set<str>
+        app_names: Vec<(str, str)> = []
+    }
+    PlanPrepared {
+        gen: u64
+        plan: Vec<PlannedItem>
+        safe_count: u64
+        safe_bytes: u64
+        review_count: u64
+        review_bytes: u64
+        skipped_running: Vec<str>
+    }
+    TrashCompleted { gen: u64, report: TrashReport, volume: VolumeStats }
+    TrashEmptiedCheck { remaining: u64, unknown: u64, freed_bytes: u64, volume: VolumeStats }
+    InstalledAppsLoaded(Vec<InstalledApp>)
+    UninstallPlanned { gen: u64, plan: UninstallPlan }
+    UninstallRefused { gen: u64, reason: str, path: str, running: bool, duplicate: bool = false }
+    HistoryLoaded { items: Vec<HistoryItem>, failed: bool }
+    AppCloseResult { path: str, message: str }
+    Notice(str)
+    UpdateChecked { manifest: Option<Manifest>, problem: Option<UpdateProblem> }
+    UpdateProgress { gen: u64, received: u64 }
+    UpdatePrepared { gen: u64, prepared: Option<PreparedUpdate>, problem: Option<UpdateProblem> }
+    UpdateInstalled { problem: Option<UpdateProblem>, relaunching: bool }
+}
+
+pub enum Msg {
+    Tick
+    SelectSection(Section)
+    RequestRefresh
+    StartFullScan
+    CancelScan
+    OpenFdaSettings
+    UsePartialMode
+    OpenTrash
+    CheckTrashEmptied
+    RevealNode(u32)
+    ToggleTechDetails
+    DismissNotice
+    // Explorador
+    SetExplorerTab(u64)
+    OpenFolder(u32)
+    GoToFolderFromOverview(u32)
+    SetLargeFilter(LargeFileFilter)
+    ShowMoreExplorer
+    // Limpieza de cachés
+    QuickCleanSafe
+    ToggleCacheItem(u32)
+    SelectAllSafeCaches
+    ClearCacheSelection
+    OpenConfirmTrash
+    CloseConfirmTrash
+    ToggleConfirmDetails
+    ConfirmMoveToTrash
+    DismissTrashBanner
+    // Desinstalador
+    RefreshApps
+    SelectApp(u64)
+    RevealApp(u64)
+    RevealUninstaller(u64)
+    SearchApps(str)
+    SetAppSort(u64)
+    ToggleAppGroup(u64)
+    ToggleAppDetails
+    SetUninstallMode(UninstallMode)
+    ToggleAppItem(u64)
+    RevealItem(u64)
+    CloseSelectedApp(u64)
+    OpenUninstall(u64)
+    CloseUninstallConfirm
+    ConfirmUninstall
+    Ignore
+    ToggleExplorerPaths
+    ToggleHistoryDetails
+    RefreshHistory
+    RevealHistory(u64)
+    ShowMoreHistory
+    Quit
+    // Actualizaciones
+    OpenUpdates
+    CloseUpdates
+    CheckForUpdates
+    StartUpdate
+    InstallUpdate
+}
+
+@derive(Copy, Eq)
+pub enum AppSort {
+    Size
+    Name
+}
+
+/// Clave estable de una app a partir de su ruta: un clic sigue señalando la misma app
+/// aunque la lista se reordene o se recargue (C3).
+@overflow(wrap)
+pub fn app_key(path: str) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..path.len() {
+        h = (h ^ path.byte(i).to_u64()) * 1099511628211
+    }
+    h
+}
+
+pub fn AppState.app_index_of_key(s: AppState, key: u64) -> Option<u64> {
+    for i in 0..s.installed_apps.len() {
+        if app_key(s.installed_apps[i].path) == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn AppState.selected_app(s: AppState) -> Option<u64> {
+    for i in 0..s.installed_apps.len() {
+        if s.installed_apps[i].path == s.selected_app_path { return .Some(i) }
+    }
+    .None
+}
+
+/// Ruta del resto cuya clave es `key` en la app seleccionada.
+pub fn AppState.related_of_key(s: AppState, key: u64) -> Option<AppRelatedFile> {
+    let .Some(i) = s.selected_app() else { return .None }
+    for r in s.installed_apps[i].related {
+        if app_key(r.path) == key { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// Hay un resultado de desinstalación en pantalla.
+pub fn AppState.shows_uninstall_result(s: AppState) -> bool {
+    if s.trash_ui is .InTrash(report) { return report.app_name != "" }
+    s.freed_from_uninstall && s.trash_ui is .Freed { .. }
+}
+
+/// Índices a mostrar según la búsqueda y el orden elegidos.
+pub fn AppState.visible_apps(s: AppState) -> Vec<u64> {
+    let needle = std.text.ascii_lower_str(s.app_search.trim())
+    let out: Vec<u64> = []
+    for i in 0..s.installed_apps.len() {
+        if needle == "" || std.text.ascii_lower_str(s.installed_apps[i].name).contains(needle) {
+            out.push(i)
+        }
+    }
+    if s.app_sort == .Name {
+        let keyed: Vec<(str, u64)> = []
+        for i in out { keyed.push((std.text.ascii_lower_str(s.installed_apps[i].name), i)) }
+        keyed.sort_by { (a: (str, u64), b: (str, u64)) -> Ordering => a.0.cmp(b.0) }
+        out = []
+        for (_, i) in keyed { out.push(i) }
+    }
+    out
+}
+
+/// Recalcula tamaños con el escaneo terminado y reordena (A1). La selección va por ruta.
+priv fn AppState.refresh_app_sizes(mut s: AppState) {
+    if !s.scan_done || s.installed_apps.is_empty() { return }
+    apply_disk_sizes(mut s.installed_apps, s.disk)
+    sort_apps(mut s.installed_apps)
+}
+
+pub struct AppState {
+    pub home: str
+    pub theme: ui.tokens.Theme
+    pub section: Section = .Overview
+    pub permission: PermissionMode = .Undecided
+    pub has_fda: bool = false
+    pub account: VolumeAccount = VolumeAccount {}
+    pub disk: Disk
+    pub breakdown: SpaceBreakdown = SpaceBreakdown {}
+    pub running_apps: std.Set<str> = std.Set.new()
+    pub scanning: bool = false
+    pub scan_done: bool = false
+    pub scan_ms: u64 = 0
+    pub scan_gen: u64 = 0
+    pub pending_rescan: bool = false
+    pub show_tech_details: bool = false
+    // Explorador
+    pub explorer_tab: ExplorerTab = .Folders
+    pub explorer_node: u32 = 0
+    pub large_filter: LargeFileFilter = .All
+    pub explorer_limit: u64 = 60
+    // Cachés
+    pub selected_caches: std.Set<u32> = std.Set.new()
+    pub trash_ui: TrashUiState = .Idle
+    pub show_confirm_details: bool = false
+    // Desinstalador
+    pub installed_apps: Vec<InstalledApp> = []
+    pub selected_app_path: str = ""
+    pub app_search: str = ""
+    pub app_sort: AppSort = .Size
+    pub collapsed_app_groups: std.Set<u64> = std.Set.new()
+    pub show_app_details: bool = false
+    pub loading_apps: bool = false
+    pub uninstall_mode: UninstallMode = .DeleteAll
+    /// Casillas cambiadas por la persona, por ruta: sobreviven a recargas y reordenaciones.
+    pub app_choices: std.Map<str, bool> = std.Map.new()
+    pub closing_app: str = ""
+    /// El aviso «liberado» viene de una desinstalación (y no de la limpieza de cachés).
+    pub freed_from_uninstall: bool = false
+    pub moving_app: str = ""
+    pub loading: bool = false
+    pub notice: str = ""
+    pub pending_jobs: Vec<Job> = []
+    /// Identificador (en minúsculas) → nombre visible de las apps instaladas.
+    pub app_names: std.Map<str, str> = std.Map.new()
+    pub show_explorer_paths: bool = false
+    // Historial
+    pub history: Vec<HistoryItem> = []
+    pub history_loading: bool = false
+    pub history_failed: bool = false
+    pub history_limit: u64 = 60
+    pub show_history_details: bool = false
+    // Actualizaciones
+    pub build: AppBuild = AppBuild {}
+    pub update: UpdateUi = .Idle
+    pub update_open: bool = false
+    pub update_gen: u64 = 0
+    /// La versión nueva ya está instalada y en espera de reabrirse.
+    pub quit_requested: bool = false
+}
+
+/// Recalcula el resumen y pone nombres de app a las cachés.
+pub fn AppState.recompute_breakdown(mut s: AppState) {
+    s.breakdown = compute_breakdown_with_running(s.disk, s.home, s.running_apps)
+    s.name_caches()
+}
+
+priv fn AppState.name_caches(mut s: AppState) {
+    for i in 0..s.breakdown.cache_candidates.len() {
+        let title = cache_title(s.breakdown.cache_candidates[i].title, s.breakdown.cache_candidates[i].path, s.app_names)
+        s.breakdown.cache_candidates[i].title = title
+    }
+}
+
+priv fn AppState.load_history(mut s: AppState) {
+    if s.history_loading { return }
+    s.history_loading = true
+    s.pending_jobs.push(.LoadHistory)
+}
+
+pub fn AppState.new(home_raw: str, theme: ui.tokens.Theme, has_fda: bool, volume: VolumeStats, snapshots: u64) -> AppState {
+    let home = normalize_home(home_raw)
+    let permission = if has_fda { PermissionMode.FullAccess } else { PermissionMode.Undecided }
+    let st = AppState {
+        home
+        theme
+        permission
+        has_fda
+        account: VolumeAccount { stats: volume, scanned_total: 0, local_snapshots: snapshots }
+        disk: Disk.new(real_root("/"), 0)
+    }
+    if has_fda {
+        st.trigger_scan()
+    }
+    st
+}
+
+pub fn AppState.is_moving_trash(s: AppState) -> bool {
+    s.trash_ui is .Moving || s.trash_ui is .Preparing
+}
+
+pub fn AppState.trigger_scan(mut s: AppState) {
+    // Jamás reemplazar `Disk` mientras hay un borrado en vuelo (evita corrupción de nodos).
+    if s.is_moving_trash() || s.update is .Installing {
+        s.pending_rescan = true
+        return
+    }
+    s.pending_rescan = false
+    s.scan_gen += 1
+    let gen = s.scan_gen
+    s.scanning = true
+    s.scan_done = false
+    s.scan_ms = 0
+    s.disk = Disk.new(real_root("/"), 0)
+    s.breakdown = SpaceBreakdown {}
+    s.explorer_node = 0
+    s.explorer_limit = 60
+    s.selected_caches = std.Set.new()
+    s.trash_ui = .Idle
+    s.pending_jobs.push(.StartScan {
+        gen
+        root: real_root("/")
+        home: s.home.clone()
+        partial: !s.has_fda
+    })
+}
+
+pub fn AppState.selected_cache_summary(s: AppState) -> (u64, u64) {
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for c in s.breakdown.cache_candidates {
+        if s.selected_caches.contains(c.node) {
+            count += 1
+            bytes += c.bytes
+        }
+    }
+    (count, bytes)
+}
+
+pub fn AppState.apply_done(mut s: AppState, move done: Done) {
+    match move done {
+        .SystemInfo { theme, has_fda, volume, snapshots } => {
+            let gained_fda = !s.has_fda && has_fda
+            s.theme = theme
+            s.has_fda = has_fda
+            s.account.stats = volume
+            s.account.local_snapshots = snapshots
+            s.loading = false
+            if has_fda {
+                s.permission = .FullAccess
+                if gained_fda {
+                    // La lista de apps se calculó sin permiso: hay que volver a leerla.
+                    if !s.installed_apps.is_empty() && !s.loading_apps {
+                        s.loading_apps = true
+                        s.pending_jobs.push(.LoadInstalledApps)
+                    }
+                    s.notice = "Acceso total al disco activado. Analizando tu Mac…"
+                    s.trigger_scan()
+                }
+            } else if s.permission == .Undecided {
+                s.notice = "Todavía no aparece el permiso activo. En Ajustes del Sistema activa MacSweep y vuelve a pulsar «Comprobar permiso»."
+            } else {
+                s.notice = "MacSweep sigue en modo parcial. Activa Acceso total al disco en Ajustes del Sistema y vuelve a comprobar."
+            }
+        }
+        .ScanBatch { gen, batch } => {
+            if gen != s.scan_gen { return }
+            s.disk.merge(move batch)
+            s.account.scanned_total = s.disk.bytes(0) + s.disk.moved_to_trash_bytes
+        }
+        .ScanFinished { gen, cancelled, elapsed_ms, snapshots, volume, has_fda, running_apps, app_names } => {
+            if gen != s.scan_gen { return }
+            for (id, name) in app_names { s.app_names.insert(std.text.ascii_lower_str(id), name.clone()) }
+            if cancelled { s.disk.mark_cancelled() }
+            s.disk.finish()
+            s.scanning = false
+            s.scan_done = true
+            s.scan_ms = elapsed_ms
+            s.has_fda = has_fda
+            if has_fda { s.permission = .FullAccess }
+            s.running_apps = move running_apps
+            s.account.stats = volume
+            s.account.local_snapshots = snapshots
+            s.account.scanned_total = s.disk.bytes(0) + s.disk.moved_to_trash_bytes
+            s.recompute_breakdown()
+            s.refresh_app_sizes()
+            if cancelled {
+                s.notice = "Análisis cancelado: ejecuta un análisis completo antes de limpiar cachés."
+            } else {
+                s.notice = ""
+            }
+        }
+        .PlanPrepared { gen, plan, safe_count, safe_bytes, review_count, review_bytes, skipped_running } => {
+            if gen != s.scan_gen || !(s.trash_ui is .Preparing) { return }
+            if plan.is_empty() {
+                s.trash_ui = .Idle
+                if !skipped_running.is_empty() {
+                    s.notice = "Todos los elementos seleccionados pertenecen a apps abiertas ahora mismo. Ciérralas primero."
+                } else {
+                    s.notice = "Ningún elemento seleccionado sigue disponible para mover. Reescanea."
+                }
+                return
+            }
+            s.show_confirm_details = false
+            s.trash_ui = .Confirming { gen, plan, safe_count, safe_bytes, review_count, review_bytes, skipped_running }
+        }
+        .TrashCompleted { gen, report, volume } => {
+            s.account.stats = volume
+            let uninstall = report.app_name != ""
+            if gen == s.scan_gen {
+                for moved in report.moved {
+                    let node = if moved.node != NONE { moved.node }
+                        else if uninstall { s.disk.find_by_usual_path(moved.source_path) ?? NONE }
+                        else { NONE }
+                    if node != NONE && node != 0 {
+                        let _ = s.disk.move_to_trash(node, s.home)
+                        let _ = s.selected_caches.remove(node)
+                    } else if node == NONE && moved.source_path != report.app_path {
+                        let _ = s.disk.move_loose_to_trash(moved.source_path, moved.bytes, s.home)
+                    }
+                }
+                // Si el explorador apuntaba a una carpeta movida, subir al primer ancestro vivo.
+                while s.explorer_node != 0 && (s.explorer_node.to_u64() >= s.disk.nodes.len() || !s.disk.nodes[s.explorer_node.to_u64()].seen) {
+                    s.explorer_node = s.disk.parent(s.explorer_node)
+                }
+                s.account.scanned_total = s.disk.bytes(0) + s.disk.moved_to_trash_bytes
+                s.recompute_breakdown()
+            }
+            if s.section == .History { s.load_history() }
+            if uninstall {
+                s.moving_app = ""
+                for moved in report.moved {
+                    if moved.source_path == report.app_path {
+                        let rest: Vec<InstalledApp> = []
+                        for a in s.installed_apps {
+                            if a.path != report.app_path { rest.push(a.clone()) }
+                        }
+                        s.installed_apps = move rest
+                        if s.selected_app_path == report.app_path {
+                            s.selected_app_path = if s.installed_apps.is_empty() { "" } else { s.installed_apps[0].path.clone() }
+                        }
+                        break
+                    }
+                }
+                s.loading_apps = true
+                s.pending_jobs.push(.LoadInstalledApps)
+            }
+            s.trash_ui = .InTrash(move report)
+            if s.pending_rescan || gen != s.scan_gen {
+                s.pending_rescan = false
+                s.trigger_scan()
+            }
+        }
+        .TrashEmptiedCheck { remaining, unknown, freed_bytes, volume } => {
+            s.account.stats = volume
+            if remaining > 0 {
+                s.notice = "Los archivos siguen en la Papelera. Vacíala en Finder y vuelve a comprobar."
+            } else if freed_bytes > 0 {
+                s.freed_from_uninstall = s.shows_uninstall_result()
+                s.trash_ui = .Freed { bytes: freed_bytes }
+                s.notice = if unknown > 0 { "No sabemos dónde quedaron $unknown elemento(s): no se cuentan como liberados." } else { "" }
+            } else {
+                s.notice = "No podemos comprobar dónde quedaron $unknown elemento(s), así que no se cuentan como liberados. Revisa la Papelera en Finder."
+            }
+        }
+        .InstalledAppsLoaded(apps) => {
+            s.loading_apps = false
+            s.installed_apps = move apps
+            for a in s.installed_apps { s.app_names.insert(std.text.ascii_lower_str(a.bundle_id), a.name.clone()) }
+            s.name_caches()
+            sort_apps(mut s.installed_apps)
+            s.refresh_app_sizes()
+            if s.selected_app() is .None {
+                s.selected_app_path = if s.installed_apps.is_empty() { "" } else { s.installed_apps[0].path.clone() }
+            }
+        }
+        .UninstallPlanned { gen, plan } => {
+            if gen != s.scan_gen || !(s.trash_ui is .Preparing) { return }
+            s.show_confirm_details = false
+            s.trash_ui = .ConfirmingUninstall { gen, plan }
+        }
+        .HistoryLoaded { items, failed } => {
+            s.history_loading = false
+            s.history_failed = failed
+            s.history = move items
+        }
+        .UninstallRefused { gen, reason, path, running, duplicate } => {
+            if gen != s.scan_gen || !(s.trash_ui is .Preparing) { return }
+            if duplicate {
+                for i in 0..s.installed_apps.len() {
+                    if s.installed_apps[i].path == path { s.installed_apps[i].has_duplicate_id = true }
+                }
+            }
+            if running {
+                for i in 0..s.installed_apps.len() {
+                    if s.installed_apps[i].path == path { s.installed_apps[i].is_running = true }
+                }
+            }
+            s.trash_ui = .Idle
+            s.notice = reason
+        }
+        .AppCloseResult { path, message } => {
+            s.closing_app = ""
+            s.notice = message.clone()
+            for i in 0..s.installed_apps.len() {
+                if s.installed_apps[i].path == path {
+                    s.installed_apps[i].is_running = message != ""
+                    if message == "" { s.installed_apps[i].running_unknown = false }
+                }
+            }
+        }
+        .Notice(text) => {
+            s.notice = text
+        }
+        .UpdateChecked { manifest, problem } => {
+            if !(s.update is .Checking) { return }
+            s.update = match move problem {
+                .Some(p) => .Failed(p.message())
+                .None => match move manifest {
+                    .Some(m) => .Available(move m)
+                    .None => .UpToDate
+                }
+            }
+        }
+        .UpdateProgress { gen, received } => {
+            if gen != s.update_gen { return }
+            if s.update is .Downloading { total, version, .. } {
+                s.update = .Downloading { received, total, version: version.clone() }
+            }
+        }
+        .UpdatePrepared { gen, prepared, problem } => {
+            if gen != s.update_gen || !(s.update is .Downloading { .. }) {
+                if move prepared is .Some(p) { s.pending_jobs.push(.DiscardUpdate(move p)) }
+                return
+            }
+            if problem is .Some(p) {
+                s.update = .Failed(p.message())
+                return
+            }
+            let .Some(p) = move prepared else { return }
+            if p.resets_permission || s.update_block() != "" {
+                s.update = .Ready(move p)
+            } else {
+                s.install(move p)
+            }
+        }
+        .UpdateInstalled { problem, relaunching } => {
+            if problem is .Some(p) {
+                s.update = .Failed(p.message())
+                if s.pending_rescan { s.trigger_scan() }
+            } else if relaunching {
+                s.update = .Installed("MacSweep se está volviendo a abrir…")
+                s.quit_requested = true
+            } else {
+                s.update = .Installed("Cierra MacSweep y vuelve a abrirlo para usar la versión nueva.")
+            }
+        }
+    }
+}
+
+pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
+    match move msg {
+        .Tick => {}
+        .SelectSection(sec) => {
+            s.section = sec
+            if sec == .History { s.load_history() }
+            if sec == .Uninstaller && s.installed_apps.is_empty() && !s.loading_apps {
+                s.loading_apps = true
+                s.pending_jobs.push(.LoadInstalledApps)
+            }
+        }
+        .RequestRefresh => {
+            s.loading = true
+            s.pending_jobs.push(.RefreshSystem)
+        }
+        .StartFullScan => {
+            if s.permission == .Undecided || s.is_moving_trash() { return }
+            s.notice = ""
+            s.trigger_scan()
+        }
+        .CancelScan => {
+            if s.scanning {
+                s.pending_jobs.push(.CancelScan)
+            }
+        }
+        .OpenFdaSettings => {
+            s.notice = "Se abrieron los Ajustes del Sistema. Activa MacSweep y pulsa «Comprobar permiso»."
+            s.pending_jobs.push(.OpenFdaSettings)
+        }
+        .UsePartialMode => {
+            s.permission = .PartialAccepted
+            s.notice = "Modo parcial activo: omitiremos carpetas protegidas por privacidad."
+            s.trigger_scan()
+        }
+        .OpenTrash => {
+            s.pending_jobs.push(.OpenTrash)
+        }
+        .CheckTrashEmptied => {
+            if s.trash_ui is .InTrash(report) {
+                s.pending_jobs.push(.CheckTrashEmptied { moved: report.moved.clone() })
+            }
+        }
+        .RevealNode(node) => {
+            if node.to_u64() < s.disk.nodes.len() && s.disk.nodes[node.to_u64()].seen {
+                s.pending_jobs.push(.Reveal(s.disk.usual_path_of(node)))
+            }
+        }
+        .ToggleTechDetails => {
+            s.show_tech_details = !s.show_tech_details
+        }
+        .DismissNotice => {
+            s.notice = ""
+        }
+        .SetExplorerTab(ix) => {
+            s.explorer_tab = if ix == 1 { ExplorerTab.LargeFiles } else { ExplorerTab.Folders }
+            s.explorer_limit = 60
+        }
+        .OpenFolder(node) => {
+            if node.to_u64() < s.disk.nodes.len() && s.disk.nodes[node.to_u64()].seen && s.disk.is_dir(node) {
+                s.explorer_node = node
+                s.explorer_limit = 60
+            }
+        }
+        .GoToFolderFromOverview(node) => {
+            s.section = .Explorer
+            s.explorer_tab = .Folders
+            if node.to_u64() < s.disk.nodes.len() && s.disk.nodes[node.to_u64()].seen && s.disk.is_dir(node) {
+                s.explorer_node = node
+                s.explorer_limit = 60
+            }
+        }
+        .SetLargeFilter(f) => {
+            s.large_filter = f
+            s.explorer_limit = 60
+        }
+        .ShowMoreExplorer => {
+            s.explorer_limit += 60
+        }
+        .QuickCleanSafe => {
+            if s.is_moving_trash() { return }
+            s.section = .Caches
+            s.select_all_safe()
+        }
+        .ToggleCacheItem(node) => {
+            if s.is_moving_trash() { return }
+            if s.selected_caches.contains(node) {
+                let _ = s.selected_caches.remove(node)
+            } else {
+                let _ = s.selected_caches.insert(node)
+            }
+        }
+        .SelectAllSafeCaches => {
+            if s.is_moving_trash() { return }
+            s.select_all_safe()
+        }
+        .ClearCacheSelection => {
+            if s.is_moving_trash() { return }
+            s.selected_caches = std.Set.new()
+        }
+        .OpenConfirmTrash => {
+            if s.is_moving_trash() || s.disk.cancelled { return }
+            let reqs: Vec<CacheTrashRequest> = []
+            for c in s.breakdown.cache_candidates {
+                if s.selected_caches.contains(c.node) {
+                    let grp = match c.tier { .Safe => "Segura", .Review => "Revisar" }
+                    let id = s.disk.dir_ids.get(c.node) ?? EntryId {}
+                    reqs.push(CacheTrashRequest {
+                        node: c.node
+                        path: c.path.clone()
+                        name: s.disk.name(c.node)
+                        bytes: c.bytes
+                        group: grp
+                        reason: c.title.clone()
+                        scan_dev: id.device
+                        scan_ino: id.ino
+                    })
+                }
+            }
+            if reqs.is_empty() { return }
+            s.trash_ui = .Preparing
+            s.pending_jobs.push(.PrepareCacheTrash { gen: s.scan_gen, items: move reqs })
+        }
+        .CloseConfirmTrash => {
+            if s.trash_ui is .Confirming { .. } { s.trash_ui = .Idle }
+        }
+        .ToggleConfirmDetails => {
+            s.show_confirm_details = !s.show_confirm_details
+        }
+        .ConfirmMoveToTrash => {
+            let taken = std.mem.replace(mut s.trash_ui, .Idle)
+            match move taken {
+                .Confirming { gen, plan, .. } => {
+                    if gen != s.scan_gen || plan.is_empty() { return }
+                    s.trash_ui = .Moving
+                    s.pending_jobs.push(.ExecuteCacheTrash { gen, plan })
+                }
+                other => {
+                    s.trash_ui = move other
+                }
+            }
+        }
+        .DismissTrashBanner => {
+            s.trash_ui = .Idle
+        }
+        .RefreshApps => {
+            if !s.loading_apps {
+                s.loading_apps = true
+                s.pending_jobs.push(.LoadInstalledApps)
+            }
+        }
+        .SelectApp(key) => {
+            if s.app_index_of_key(key) is .Some(i) {
+                // Cada app empieza en el modo por defecto.
+                if s.selected_app_path != s.installed_apps[i].path {
+                    s.uninstall_mode = .DeleteAll
+                    s.notice = ""
+                }
+                if s.shows_uninstall_result() { s.trash_ui = .Idle }
+                s.selected_app_path = s.installed_apps[i].path.clone()
+            }
+        }
+        .SetUninstallMode(mode) => {
+            s.uninstall_mode = mode
+        }
+        .ToggleAppItem(key) => {
+            if s.related_of_key(key) is .Some(r) {
+                if r.needs_admin { return }
+                let now = s.app_choices.lookup(r.path) ?? r.selected
+                s.app_choices.insert(r.path.clone(), !now)
+            }
+        }
+        .RevealItem(key) => {
+            if s.related_of_key(key) is .Some(r) { s.pending_jobs.push(.Reveal(r.path.clone())) }
+        }
+        .CloseSelectedApp(key) => {
+            if s.closing_app != "" || s.is_moving_trash() { return }
+            if s.app_index_of_key(key) is .Some(i) {
+                s.closing_app = s.installed_apps[i].path.clone()
+                s.notice = ""
+                s.pending_jobs.push(.CloseApp(app_with_choices(s.installed_apps[i], s.app_choices)))
+            }
+        }
+        .OpenUninstall(key) => {
+            if s.closing_app != "" || s.is_moving_trash() { return }
+            if s.app_index_of_key(key) is .Some(i) {
+                if uninstall_block(s.installed_apps[i]) is .Some(_) { return }
+                let app = app_with_choices(s.installed_apps[i], s.app_choices)
+                let mode = effective_mode(app, s.uninstall_mode)
+                s.notice = ""
+                s.trash_ui = .Preparing
+                s.pending_jobs.push(.PrepareUninstall { gen: s.scan_gen, app, mode })
+            }
+        }
+        .CloseUninstallConfirm => {
+            if s.trash_ui is .ConfirmingUninstall { .. } { s.trash_ui = .Idle }
+        }
+        .ConfirmUninstall => {
+            let taken = std.mem.replace(mut s.trash_ui, .Idle)
+            match move taken {
+                .ConfirmingUninstall { gen, plan } => {
+                    if gen != s.scan_gen { return }
+                    s.trash_ui = .Moving
+                    s.moving_app = plan.ident.name.clone()
+                    s.pending_jobs.push(.ExecuteUninstall { gen, plan })
+                }
+                other => {
+                    s.trash_ui = move other
+                }
+            }
+        }
+        .Ignore => {}
+        .ToggleExplorerPaths => s.show_explorer_paths = !s.show_explorer_paths
+        .ToggleHistoryDetails => s.show_history_details = !s.show_history_details
+        .RefreshHistory => s.load_history()
+        .RevealHistory(i) => {
+            if i < s.history.len() && s.history[i].trash_path != "" {
+                s.pending_jobs.push(.Reveal(s.history[i].trash_path.clone()))
+            }
+        }
+        .ShowMoreHistory => s.history_limit += 60
+        .RevealApp(key) => {
+            if s.app_index_of_key(key) is .Some(i) {
+                s.pending_jobs.push(.Reveal(s.installed_apps[i].path.clone()))
+            }
+        }
+        .RevealUninstaller(key) => {
+            if s.app_index_of_key(key) is .Some(i) && s.installed_apps[i].official_uninstaller_path != "" {
+                s.pending_jobs.push(.Reveal(s.installed_apps[i].official_uninstaller_path.clone()))
+            }
+        }
+        .SearchApps(text) => {
+            s.app_search = text
+        }
+        .SetAppSort(ix) => {
+            s.app_sort = if ix == 1 { AppSort.Name } else { AppSort.Size }
+        }
+        .ToggleAppGroup(group) => {
+            if !s.collapsed_app_groups.remove(group) { let _ = s.collapsed_app_groups.insert(group) }
+        }
+        .ToggleAppDetails => {
+            s.show_app_details = !s.show_app_details
+        }
+        .Quit => {}
+        .OpenUpdates => {
+            s.update_open = true
+            // Un resultado antiguo no se presenta como actual.
+            if s.update is .UpToDate || s.update is .Failed(_) { s.update = .Idle }
+        }
+        .CloseUpdates => s.close_updates()
+        .CheckForUpdates => {
+            // Sin configuración no se pide nada: ni una conexión.
+            if s.build.config is .None { return }
+            if s.update is .Checking || s.update is .Downloading { .. } || s.update is .Ready(_) || s.update is .Installing || s.update is .Installed { return }
+            s.update = .Checking
+            s.pending_jobs.push(.CheckUpdate)
+        }
+        .StartUpdate => {
+            if s.update_block() != "" { return }
+            let taken = std.mem.replace(mut s.update, .Idle)
+            match move taken {
+                .Available(m) => {
+                    s.update_gen += 1
+                    s.update = .Downloading { received: 0, total: m.zip_size, version: m.version.clone() }
+                    s.pending_jobs.push(.DownloadUpdate { gen: s.update_gen, manifest: move m })
+                }
+                other => s.update = move other
+            }
+        }
+        .InstallUpdate => {
+            if s.update_block() != "" { return }
+            let taken = std.mem.replace(mut s.update, .Idle)
+            match move taken {
+                .Ready(p) => s.install(move p)
+                other => s.update = move other
+            }
+        }
+    }
+}
+
+/// Por qué no se puede instalar ahora mismo; "" si se puede.
+pub fn AppState.update_block(s: AppState) -> str {
+    if s.scanning { return "Espera a que termine el análisis para actualizar." }
+    if s.is_moving_trash() || s.trash_ui is .Confirming { .. } || s.trash_ui is .ConfirmingUninstall { .. } {
+        return "Termina primero la limpieza o desinstalación en curso."
+    }
+    if s.closing_app != "" { return "Espera a que termine de cerrarse la otra app." }
+    ""
+}
+
+priv fn AppState.install(mut s: AppState, move p: PreparedUpdate) {
+    s.update = .Installing(p.version.clone())
+    s.pending_jobs.push(.InstallUpdate(move p))
+}
+
+priv fn AppState.close_updates(mut s: AppState) {
+    // A media instalación no se puede abandonar.
+    if s.update is .Installing || s.update is .Installed { return }
+    s.update_open = false
+    let taken = std.mem.replace(mut s.update, .Idle)
+    match move taken {
+        .Downloading { .. } => {
+            s.update_gen += 1
+            s.pending_jobs.push(.CancelUpdate)
+        }
+        .Ready(p) => s.pending_jobs.push(.DiscardUpdate(move p))
+        other => s.update = move other
+    }
+}
+
+priv fn AppState.select_all_safe(mut s: AppState) {
+    s.selected_caches = std.Set.new()
+    for c in s.breakdown.cache_candidates {
+        if c.tier == .Safe {
+            let _ = s.selected_caches.insert(c.node)
+        }
+    }
+}

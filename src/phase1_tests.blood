@@ -1,0 +1,259 @@
+/// Pruebas unitarias de Fase 1: contabilidad de categorías, cachés conservadoras,
+/// tabla de rutas hostiles, escaneo real, symlinks en ancestros, traspaso a Papelera y log JSONL.
+namespace macsweep
+
+priv fn add_synth(mut d: Disk, parent: u32, name: str, dir: bool, bytes: u64) -> u32 {
+    let id = d.nodes.len().to_u32()
+    let name_at = d.names.len().to_u32()
+    d.names.push_str(name)
+    d.nodes.push(Node {
+        bytes: 0
+        parent
+        first: NONE
+        next: d.nodes[parent.to_u64()].first
+        name_at
+        newest: 1_700_000_000
+        name_len: name.len().to_u16()
+        dir
+        seen: true
+    })
+    d.nodes[parent.to_u64()].first = id
+    if bytes > 0 {
+        let at = id.to_u64()
+        loop {
+            d.nodes[at].bytes += bytes
+            if at == 0 { break }
+            at = d.nodes[at].parent.to_u64()
+            continue()
+        }
+    }
+    id
+}
+
+test "invariante de contabilidad: suma de categorias iguala exactamente al total del volumen Data" {
+    let home = "/Users/ana"
+    let d = Disk.new("/System/Volumes/Data", 1_700_000_000)
+    d.nodes[0].bytes += 500_000
+
+    let apps = add_synth(mut d, 0, "Applications", true, 0)
+    let _ = add_synth(mut d, apps, "Spotify.app", true, 400_000_000)
+
+    let users = add_synth(mut d, 0, "Users", true, 0)
+    let ana = add_synth(mut d, users, "ana", true, 0)
+    let _ = add_synth(mut d, ana, "Documents", true, 2_000_000_000)
+    let _ = add_synth(mut d, ana, "Downloads", true, 1_500_000_000)
+    let _ = add_synth(mut d, ana, ".Trash", true, 800_000_000)
+    let _ = add_synth(mut d, ana, "Developer", true, 3_000_000_000)
+
+    let lib = add_synth(mut d, ana, "Library", true, 0)
+    let caches = add_synth(mut d, lib, "Caches", true, 0)
+    let _ = add_synth(mut d, caches, "com.spotify.client", true, 600_000_000)
+    let _ = add_synth(mut d, caches, "com.apple.Safari", true, 300_000_000)
+    let _ = add_synth(mut d, lib, "Mobile Documents", true, 1_200_000_000)
+    let _ = add_synth(mut d, lib, "CloudStorage", true, 900_000_000)
+    let _ = add_synth(mut d, lib, "Application Support", true, 2_500_000_000)
+
+    let _ = add_synth(mut d, users, "Shared", true, 250_000_000)
+    let _ = add_synth(mut d, users, "invitado", true, 350_000_000)
+
+    let _ = add_synth(mut d, 0, "Library", true, 1_100_000_000)
+    let _ = add_synth(mut d, 0, "private", true, 4_000_000_000)
+
+    let b = compute_breakdown_with_running(d, home, std.Set.new())
+    assert b.sum_categories() == d.bytes(0)
+    assert b.totals[DiskCategory.Apps.ix()] == 400_000_000
+    assert b.totals[DiskCategory.Personal.ix()] == 2_000_000_000 + 1_500_000_000 + 1_200_000_000 + 900_000_000
+    assert b.totals[DiskCategory.Trash.ix()] == 800_000_000
+    assert b.totals[DiskCategory.OtherUsers.ix()] == 250_000_000 + 350_000_000
+    assert b.totals[DiskCategory.AppData.ix()] == 600_000_000 + 300_000_000 + 2_500_000_000 + 1_100_000_000
+    assert b.totals[DiskCategory.SystemTech.ix()] == 500_000 + 3_000_000_000 + 4_000_000_000
+}
+
+test "VolumeAccount expone sobreconteo APFS cuando lo escaneado supera data_used" {
+    let acc = VolumeAccount {
+        stats: VolumeStats {
+            container_total: 500_000_000_000
+            container_free: 400_000_000_000
+            data_used: 100_000_000_000
+            valid: 1
+        }
+        scanned_total: 120_000_000_000
+        local_snapshots: 0
+    }
+    assert acc.unexplained_data() == 0
+    assert acc.overcounted_data() == 20_000_000_000
+}
+
+test "detector conservador excluye JetBrains, llama.cpp, LocalHistory y baja CacheStorage/SQLite a Review" {
+    let home = "/Users/ana"
+    let d = Disk.new("/System/Volumes/Data", 1_700_000_000)
+    let users = add_synth(mut d, 0, "Users", true, 0)
+    let ana = add_synth(mut d, users, "ana", true, 0)
+    let lib = add_synth(mut d, ana, "Library", true, 0)
+    let caches = add_synth(mut d, lib, "Caches", true, 0)
+
+    // Lista blanca limpia -> Safe
+    let _ = add_synth(mut d, caches, "com.spotify.client", true, 50_000_000)
+    // Lista blanca pero con CacheStorage anidado -> baja a Review
+    let chrome = add_synth(mut d, caches, "Google", true, 70_000_000)
+    d.nodes[chrome.to_u64()].flags = FLAG_HAS_CACHE_STORAGE
+    // Con LocalHistory (aunque no se llame JetBrains) -> excluido por completo
+    let custom_ide = add_synth(mut d, caches, "MiIDE", true, 60_000_000)
+    d.nodes[custom_ide.to_u64()].flags = FLAG_HAS_LOCAL_HISTORY
+    // Excluidos por nombre
+    let _ = add_synth(mut d, caches, "JetBrains", true, 2_400_000_000)
+    let _ = add_synth(mut d, caches, "llama.cpp", true, 4_000_000_000)
+    let _ = add_synth(mut d, caches, "com.apple.bird", true, 80_000_000)
+    // Desconocido -> Review (nunca Safe)
+    let _ = add_synth(mut d, caches, "ms-playwright", true, 200_000_000)
+    // Instalador .dmg en Descargas -> Review
+    let dl = add_synth(mut d, ana, "Downloads", true, 0)
+    let _ = add_synth(mut d, dl, "Chrome.dmg", false, 120_000_000)
+    let _ = add_synth(mut d, dl, "tesis.docx", false, 20_000_000)
+
+    let cands = collect_cache_candidates_with_running(d, home, std.Set.new())
+    assert cands.len() == 4
+    // Ordenados de mayor a menor: ms-playwright (200M, Review), Chrome.dmg (120M, Review), Google (70M, Review), Spotify (50M, Safe)
+    assert cands[0].path == "/Users/ana/Library/Caches/ms-playwright" && cands[0].tier == .Review
+    assert cands[1].path == "/Users/ana/Downloads/Chrome.dmg" && cands[1].tier == .Review
+    assert cands[2].path == "/Users/ana/Library/Caches/Google" && cands[2].tier == .Review
+    assert cands[3].path == "/Users/ana/Library/Caches/com.spotify.client" && cands[3].tier == .Safe
+}
+
+test "tabla de rutas hostiles bloquea bypasses por barra final, punto, com.apple y subcarpetas prohibidas" {
+    let home = "/Users/ana"
+    let hostile_cache: Vec<str> = [
+        "/Users/ana/Library/Caches/"
+        "/Users/ana/Library/Caches/."
+        "/Users/ana/Library/Caches/.."
+        "/Users/ana/Downloads/."
+        "/Users/ana/Downloads/tesis.docx"
+        "/Users/ana/Downloads/sub/inst.dmg"
+        "/Users/ana/Library/Caches/com.apple.Safari/x"
+        "/Users/ana/Library/Caches/group.com.apple.notes"
+        "/Applications/Spotify.app"
+    ]
+    for p in hostile_cache {
+        assert !is_authorized_root(p, home, .CacheCleanup)
+    }
+
+    let hostile_uninstall: Vec<str> = [
+        "/Users/ana/Library/"
+        "/Users/ana/Library/."
+        "/Applications/"
+        "/Applications/Utilities"
+        "/Applications/Spotify.app/Contents/Info.plist"
+        "/Users/ana/Library/Keychains/login.keychain-db"
+        "/Users/ana/Library/Mail/V10"
+        "/Users/ana/Library/Messages/Attachments"
+        "/Users/ana/Library/Application Support/MobileSync/Backup"
+        "/Users/ana/Library/Containers/com.apple.mail/Data"
+        "/Users/ana/Library/Group Containers/group.com.apple.notes"
+        "/Users/ana/Library/Group Containers/ABCDE12345.com.apple.shared"
+        "/Library/Preferences/com.apple.loginwindow.plist"
+        "/private/var/db/something"
+    ]
+    for p in hostile_uninstall {
+        assert !is_authorized_root(p, home, .AppUninstall)
+    }
+
+    // Rutas válidas
+    assert is_authorized_root("/Users/ana/Downloads/App.dmg", home, .CacheCleanup)
+    assert is_authorized_root("/Users/ana/Downloads/App.pkg", home, .CacheCleanup)
+    assert is_authorized_root("/Applications/Spotify.app", home, .AppUninstall)
+    assert is_authorized_root("/Applications/Suite/MiApp.app", home, .AppUninstall)
+    assert is_authorized_root("/Users/ana/Library/Preferences/com.spotify.client.plist", home, .AppUninstall)
+}
+
+test "dedupe_nested_plan es insensible a mayusculas para APFS" {
+    let items: Vec<PlannedItem> = [
+        PlannedItem { path: "/Users/ana/Library/Caches/MyApp/Sub", is_dir: true, bytes: 10, dev: 1, ino: 2, group: "Caché", reason: "id" }
+        PlannedItem { path: "/Users/ana/Library/Caches/myapp", is_dir: true, bytes: 100, dev: 1, ino: 1, group: "Caché", reason: "id" }
+        PlannedItem { path: "/Users/ana/Library/Caches/MYAPP", is_dir: true, bytes: 100, dev: 1, ino: 1, group: "Caché", reason: "dup" }
+    ]
+    let deduped = dedupe_nested_plan(items)
+    assert deduped.len() == 1
+    assert deduped[0].path == "/Users/ana/Library/Caches/myapp"
+}
+
+test "Disk.remove desenlaza descendientes sin doble resta y move_to_trash traspasa a Papelera" {
+    let home = "/Users/ana"
+    let d = Disk.new("/System/Volumes/Data", 1_700_000_000)
+    let users = add_synth(mut d, 0, "Users", true, 0)
+    let ana = add_synth(mut d, users, "ana", true, 0)
+    let trash = add_synth(mut d, ana, ".Trash", true, 100_000_000)
+    let lib = add_synth(mut d, ana, "Library", true, 0)
+    let caches = add_synth(mut d, lib, "Caches", true, 0)
+    let app_cache = add_synth(mut d, caches, "com.spotify.client", true, 0)
+    let big_child = add_synth(mut d, app_cache, "blob.bin", false, 500_000_000)
+    let _ = add_synth(mut d, caches, "otro", true, 400_000_000)
+
+    assert d.large_files_filtered(100_000_000, 10, .All).len() == 1
+    let moved = d.move_to_trash(app_cache, home)
+    assert moved == 500_000_000
+    // Retirar el hijo después de retirar al padre no debe restar nada
+    assert d.remove(big_child) == 0
+    // Los descendientes retirados desaparecen de large_files
+    assert d.large_files_filtered(100_000_000, 10, .All).is_empty()
+    // El tamaño se traspasó a Papelera (100M + 500M = 600M), el total del disco se conserva
+    assert d.bytes(trash) == 600_000_000
+    assert d.bytes(0) == 1_000_000_000
+}
+
+test "Scan real detecta CacheStorage, SQLite, symlinks en ancestros y cancelacion" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, BulkFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-scan")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/Library/Caches/AppWeb/WebKit/CacheStorage")?
+        std.sys.write_text("$root/Library/Caches/AppWeb/WebKit/CacheStorage/data.sqlite", "abc")?
+
+        let disk = Disk.new(root, 1_700_000_000)
+        let scan = Scan.new(root, false)
+        defer (move scan).close()
+        scan.run(root)
+        while scan.merge_into(mut disk, 1_000_000_000) {}
+        disk.finish()
+
+        let .Some(app_node) = disk.find_by_usual_path("$root/Library/Caches/AppWeb") else {
+            assert false
+            return
+        }
+        assert (disk.flags(app_node) & FLAG_HAS_CACHE_STORAGE) != 0
+        assert (disk.flags(app_node) & FLAG_HAS_SQLITE) != 0
+        assert disk.dir_ids.contains(app_node)
+    }
+}
+
+test "has_symlink_ancestor detecta symlink real en directorio padre" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-sym")?
+        defer { let _ = try tmp.close() }
+        let home = tmp.path()
+        std.sys.Fs.make_dir_all("$home/real_dir")?
+        std.sys.write_text("$home/real_dir/item.plist", "ok")?
+        std.sys.Fs.make_dir_all("$home/Library")?
+        // Crear enlace simbólico ~/Library/Preferences -> ~/real_dir
+        let cmd = std.sys.command("/bin/ln")
+        std.sys.arg(mut cmd, "-s")
+        std.sys.arg(mut cmd, "$home/real_dir")
+        std.sys.arg(mut cmd, "$home/Library/Preferences")
+        let _ = std.sys.Process.run(cmd)?
+
+        assert has_symlink_ancestor("$home/Library/Preferences/item.plist", home)
+        assert !has_symlink_ancestor("$home/real_dir/item.plist", home)
+    }
+}
+
+test "format_log_jsonl escapa tabuladores y comillas sin romper el formato" {
+    let line = format_log_jsonl(TrashLogEntry {
+        timestamp_sec: 1_700_000_000
+        source_path: "/Users/ana/a\tb\"c"
+        trash_path: "/Users/ana/.Trash/x"
+        bytes: 42
+        group: "Caché"
+    })
+    assert line.contains("\\t")
+    assert line.contains("\\\"")
+    assert line.ends_with("\n")
+}
