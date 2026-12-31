@@ -269,6 +269,7 @@ Solo se marca lo comprobado. «En vivo» = falta probarlo en la app abierta sobr
 - [ ] Teclado y VoiceOver en la ventana real. *(Pruebas sin ventana: Return no confirma por defecto y Escape cancela. VoiceOver: en vivo.)*
 - [ ] El zip se abre en el segundo Mac. *(En vivo.)*
 - [x] Una copia configurada se actualiza sola desde una publicación firmada. *(Pruebas y ensayo real sin ventana con servidor local, en Apple Silicon y con el código Intel bajo Rosetta.)*
+- [x] Una copia anterior se actualiza desde las publicaciones de GitHub (Apple Silicon, `--update-now`).
 - [ ] Actualizar desde GitHub con el botón, en el iMac Intel con macOS 13: descarga, aviso de Gestión de apps, Papelera y reapertura. *(En vivo.)*
 
 ---

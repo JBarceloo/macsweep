@@ -34,7 +34,7 @@ El icono ya está generado. Si cambias `packaging/icon.svg`, ejecuta `swift pack
 
 ## Abrirlo en el segundo Mac
 
-1. Copia `dist/MacSweep.zip` al otro Mac (AirDrop, memoria USB…) y descomprímelo.
+1. En el otro Mac, descarga [MacSweep.zip](https://github.com/JBarceloo/macsweep/releases/latest/download/MacSweep.zip) de la última publicación y descomprímelo.
 2. Arrastra `MacSweep.app` a Aplicaciones y ábrela. macOS la bloqueará porque no está certificada por Apple: cierra el aviso sin moverla a la Papelera.
 3. Ve a **Ajustes del Sistema > Privacidad y seguridad**, baja hasta «Seguridad» y pulsa **Abrir igualmente**.
 4. Confirma con tu contraseña o Touch ID. Solo hace falta la primera vez.
@@ -101,7 +101,7 @@ La app solo instala lo que venga firmado con tu clave, sea más nuevo que lo que
 
 Sin `packaging/update.conf`, `package-macos.sh` funciona igual y la app indica que las actualizaciones no están configuradas. La versión sale de `packaging/VERSION`.
 
-Si macOS impide la sustitución, permite MacSweep en **Ajustes del Sistema > Privacidad y seguridad > Gestión de apps**. *El actualizador se ha probado con un servidor local en un Mac con Apple Silicon (también el código Intel con Rosetta); falta probarlo con GitHub y en un Mac Intel con macOS 13.*
+Si macOS impide la sustitución, permite MacSweep en **Ajustes del Sistema > Privacidad y seguridad > Gestión de apps**. *El actualizador se ha probado en un Mac con Apple Silicon, con GitHub (desde la línea de órdenes) y con un servidor local (también el código Intel con Rosetta); falta probarlo en un Mac Intel con macOS 13.*
 
 ## Créditos y licencias
 
