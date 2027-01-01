@@ -358,10 +358,18 @@ pub fn probe_path(path: str) -> PathKind needs { std.os.Libc } {
 pub struct TrashTally {
     pub freed_bytes: u64 = 0
     pub remaining: u64 = 0
+    pub restored: u64 = 0
     pub unknown: u64 = 0
 }
 
+priv fn same_disk_entry(path: str, dev: u64, ino: u64) -> bool needs { std.os.Libc } {
+    if dev == 0 || ino == 0 { return false }
+    if inspect_for_plan(path) is .Some((d, i, _)) { d == dev && i == ino } else { false }
+}
+
 /// Solo cuenta como liberado lo que se sabe dónde quedó y ya no está (A3).
+/// Si volvió a su carpeta original con la misma identidad en disco (Finder > Deshacer),
+/// se cuenta como devuelto y no como liberado.
 pub fn tally_trash(moved: Vec<MovedRecord>) -> TrashTally needs { std.os.Libc } {
     let t = TrashTally {}
     for rec in moved {
@@ -370,9 +378,27 @@ pub fn tally_trash(moved: Vec<MovedRecord>) -> TrashTally needs { std.os.Libc } 
             continue
         }
         match probe_path(rec.trash_path) {
-            .Missing => t.freed_bytes += rec.bytes
+            .Missing => {
+                if same_disk_entry(rec.source_path, rec.dev, rec.ino) {
+                    t.restored += 1
+                } else {
+                    t.freed_bytes += rec.bytes
+                }
+            }
             .Unreadable => t.unknown += 1
-            .Symlink | .Present => t.remaining += 1
+            .Present => {
+                // Si se vació la Papelera y luego cayó otro elemento distinto con el mismo nombre, ya no es el nuestro.
+                if rec.dev != 0 && rec.ino != 0 && !same_disk_entry(rec.trash_path, rec.dev, rec.ino) {
+                    if same_disk_entry(rec.source_path, rec.dev, rec.ino) {
+                        t.restored += 1
+                    } else {
+                        t.freed_bytes += rec.bytes
+                    }
+                } else {
+                    t.remaining += 1
+                }
+            }
+            .Symlink => t.remaining += 1
         }
     }
     t

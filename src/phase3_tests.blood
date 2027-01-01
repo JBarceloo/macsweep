@@ -434,9 +434,15 @@ test "lo que no se sabe dónde quedó nunca cuenta como liberado (A3)" {
         assert tally.remaining == 1
     }
     let st = AppState.new("/Users/ana", .Light, false, VolumeStats { valid: 1 }, 0)
-    st.apply_done(.TrashEmptiedCheck { remaining: 0, unknown: 2, freed_bytes: 0, volume: st.account.stats })
+    st.trash_ui = .InTrash(TrashReport { moved_count: 2, moved_bytes: 100, moved: [MovedRecord { source_path: "/a", trash_path: "", bytes: 100 }] })
+    let wg = st.trash_watch_gen
+    st.apply_done(.TrashEmptiedCheck { gen: wg, remaining: 0, unknown: 2, freed_bytes: 0, volume: .None })
     assert !(st.trash_ui is .Freed { .. })
-    assert st.notice != ""
+    assert st.trash_unverifiable
+    // No sigue consultando en bucle cuando macOS no deja inspeccionar la Papelera.
+    let _ = std.mem.replace(mut st.pending_jobs, [])
+    st.poll_trash(10_000)
+    assert st.pending_jobs.is_empty()
 }
 
 test "la vista del desinstalador se dibuja a 960x640 con lista y detalle" {

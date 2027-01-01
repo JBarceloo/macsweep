@@ -1,69 +1,122 @@
-/// Vista 5: Historial de lo que MacSweep movió a la Papelera (solo lectura).
+/// Vista 5: Historial editorial («Registro seguro de cambios») agrupado entre lo que sigue
+/// en la Papelera (restaurable en un clic) y lo ya liberado o restaurado.
 namespace macsweep
 
-pub fn draw_history_header(s: AppState, mut v: ui.View<Msg>) {
-    let trash = s.breakdown.totals[DiskCategory.Trash.ix()]
-    let sub = if s.scan_done && trash > 0 { "La Papelera ocupa ${size_text(trash)} hasta que la vacíes." } else { "Lo que has movido a la Papelera con MacSweep." }
-    page_header(mut v, "Historial", sub, false, s.theme) { mut v =>
-        if !s.history.is_empty() {
-            button(mut v, "hi_det", if s.show_history_details { "Ocultar rutas" } else { "Ver rutas" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .ToggleHistoryDetails)
-        }
-        icon_button(mut v, "hi_reload", "arrow.clockwise", "Actualizar historial", 28.0, true, s.theme, .RefreshHistory)
-        button(mut v, "hi_trash", "Abrir Papelera", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .OpenTrash)
-    }
-}
-
-/// El registro no guarda si era carpeta: se deduce del nombre y de dónde estaba.
-priv fn looks_like_folder(path: str) -> bool {
-    let name = last_component(path)
-    if name.ends_with(".app") || !name.contains(".") { return true }
-    path.contains("/Library/") && !name.ends_with(".plist") && !name.ends_with(".log")
-}
-
 pub fn draw_history(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
-    if s.history_failed {
-        callout(mut v, "hi_err", .Warn, "No se pudo leer el historial", "El archivo existe pero macOS no dejó abrirlo.", s.theme)
-        return
-    }
-    if s.history.is_empty() {
-        if s.history_loading { callout(mut v, "hi_wait", .Info, "", "Leyendo el historial…", s.theme) }
-        else { empty_state(mut v, "clock.arrow.circlepath", "Todavía no hay nada", "Aquí aparecerá lo que muevas a la Papelera.", s.theme, .None) }
-        return
-    }
+    let t = tones(s.theme)
+    v.col("hist_wrap", ui.Box { w: .Fill, max_w: 880.0, h: .Hug, gap: 18.0 }) { mut v =>
+        v.row("hist_top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .End }) { mut v =>
+            v.col("hist_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                headline(mut v, "hist_h", "Registro seguro de cambios", 26.0, pal.text)
+                v.describe_heading()
+                paragraph(mut v, "hist_sub", "Aquí ves todo lo que has enviado a la Papelera con MacSweep. Mientras siga en la Papelera puedes restaurarlo en un clic.", 13.0, FONT_BODY, pal.muted)
+            }
+            icon_button(mut v, "hi_reload", "arrow.clockwise", "Actualizar historial", 30.0, true, s.theme, .RefreshHistory)
+            styled_button(mut v, "hi_trash", "Abrir Papelera", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, t.card, pal.text, .Some(t.hairline), s.theme, .OpenTrash)
+        }
 
-    let shown = std.num.min(s.history.len(), s.history_limit)
-    panel(mut v, "hi_card", s.theme) { mut v =>
-        v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-            for i in 0..shown {
-                let h = s.history[i]
-                let title = moved_name(h.source_path, s.app_names)
-                v.row("hi_$i", ui.Box { w: .Fill, h: .Hug, min_h: 50.0, gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 5.0) }) { mut v =>
-                    finder_icon(mut v, "ico", h.source_path, looks_like_folder(h.source_path), 30.0)
-                    v.col("c", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                        v.text("n", ui.tokens.fit(title, 52, .Middle), text_style(mut v, 13.5, ui.FACE_MEDIUM, pal.text))
-                        let state = match h.state {
-                            .InTrash => "En la Papelera (aún ocupa)"
-                            .Restored => "Devuelto a su sitio"
-                            .Gone => "Ya no está en la Papelera"
-                            .Unknown => "No sabemos si sigue en la Papelera"
-                        }
-                        v.text("m", "${h.when} · $state", text_style(mut v, 11.5, ui.FACE_REGULAR, pal.muted))
-                        if s.show_history_details {
-                            paragraph(mut v, "p", "Estaba en: ${h.source_path}", 11.5, ui.FACE_REGULAR, pal.muted)
-                            if h.trash_path != "" { paragraph(mut v, "t", "En la Papelera como: ${h.trash_path}", 11.5, ui.FACE_REGULAR, pal.muted) }
-                        }
-                    }
-                    right_text(mut v, "b", size_text(h.bytes), 72.0, 13.5, ui.FACE_SEMIBOLD, pal.text)
-                    if h.state == .InTrash {
-                        icon_button(mut v, "f", "arrow.up.forward.square", "Mostrar en Finder: $title", 28.0, false, s.theme, .RevealHistory(i))
-                    } else {
-                        v.spacer("f_gap", .Fixed(28.0), .Fixed(28.0))
-                    }
-                }
+        if s.history_failed {
+            callout(mut v, "hi_err", .Warn, "No se pudo leer el historial", "El archivo existe pero macOS no dejó abrirlo.", s.theme)
+            return
+        }
+        if s.history.is_empty() {
+            if s.history_loading {
+                callout(mut v, "hi_wait", .Info, "", "Leyendo el historial…", s.theme)
+            } else {
+                empty_state(mut v, "clock.arrow.circlepath", "Todavía no hay nada", "Aquí aparecerá lo que muevas a la Papelera.", s.theme, .None)
+            }
+            return
+        }
+
+        let shown = std.num.min(s.history.len(), s.history_limit)
+        let in_trash: Vec<u64> = []
+        let past: Vec<u64> = []
+        let in_trash_bytes: u64 = 0
+        let freed_bytes: u64 = 0
+        for i in 0..shown {
+            let h = s.history[i]
+            if h.state == .InTrash {
+                in_trash.push(i)
+                in_trash_bytes += h.bytes
+            } else {
+                past.push(i)
+                if h.state == .Gone { freed_bytes += h.bytes }
             }
         }
+
+        if !in_trash.is_empty() {
+            draw_history_group(s, "hi_active", "EN LA PAPELERA", "${size_text(in_trash_bytes)} actualmente en la Papelera", in_trash, pal, mut v)
+        }
+        if !past.is_empty() {
+            let right = if freed_bytes > 0 { "${size_text(freed_bytes)} liberados definitivamente" } else { "${count_items(past.len())}" }
+            draw_history_group(s, "hi_past", "HISTORIAL ANTERIOR", right, past, pal, mut v)
+        }
+
         if s.history.len() > shown {
             button(mut v, "hi_more", "Mostrar más (${s.history.len() - shown} restantes)", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, s.theme, .ShowMoreHistory)
         }
     }
+}
+
+priv fn draw_history_group(s: AppState, key: str, title: str, right_summary: str, indices: Vec<u64>, pal: ui.Theme, mut v: ui.View<Msg>) {
+    let t = tones(s.theme)
+    flush_card(mut v, key, s.theme) { mut v =>
+        let hdr_st = v.style(ui.Style { bg: .Some(t.card_header), pad: ui.Insets.xy(18.0, 11.0) })
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: hdr_st }) { mut v =>
+            v.text("l", title, text_style(mut v, 10.5, FONT_SEMIBOLD, pal.muted))
+            v.rect("sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
+            v.text("r", right_summary, text_style(mut v, 12.0, FONT_BODY, pal.muted))
+        }
+
+        for idx in indices {
+            hdivider(mut v, "hi_d_$idx", s.theme)
+            let h = s.history[idx]
+            let name = moved_name(h.source_path, s.app_names)
+            let state_sub = match h.state {
+                .InTrash => "Movido desde ${parent_label(h.source_path, s.home)}"
+                .Gone => "Papelera vaciada"
+                .Restored => "Devuelto a su sitio"
+                .Unknown => "Estado sin confirmar"
+            }
+            let row_st = v.style(ui.Style { pad: ui.Insets.xy(18.0, 15.0) })
+            v.row("hi_$idx", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
+                if h.state == .InTrash {
+                    v.system_symbol("ico", "trash", 18.0, 14.5, 2, .Color { color: t.ochre_ink })
+                } else {
+                    v.system_symbol("ico", "checkmark.circle", 18.0, 14.5, 2, .Color { color: if h.state == .Gone { t.sage_ink } else { pal.muted } })
+                }
+                v.decorative()
+                v.col("c", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("n", ui.tokens.fit(name, 46, .Middle), text_style(mut v, 13.5, FONT_SEMIBOLD, pal.text))
+                    v.text("m", "${h.when} · $state_sub", text_style(mut v, 11.5, FONT_BODY, pal.muted))
+                    if s.show_history_details {
+                        paragraph(mut v, "p", "Estaba en: ${h.source_path}", 11.0, FONT_MONO, pal.subtle)
+                        if h.trash_path != "" { paragraph(mut v, "t", "En la Papelera: ${h.trash_path}", 11.0, FONT_MONO, pal.subtle) }
+                    }
+                }
+                match h.state {
+                    .InTrash => pill_tag(mut v, "st", "En la Papelera (ocupa espacio)", t.ochre_bg, t.ochre_ink, false)
+                    .Gone => pill_tag(mut v, "st", "Liberado", t.sage_bg, t.sage_ink, false)
+                    .Restored => pill_tag(mut v, "st", "Restaurado", t.ice_bg, pal.accent, false)
+                    .Unknown => pill_tag(mut v, "st", "Sin confirmar", t.pill_bg, pal.muted, false)
+                }
+                right_mono(mut v, "b", size_text(h.bytes), 74.0, 12.5, FONT_MONO_SEMIBOLD, pal.text)
+                if h.state == .InTrash {
+                    let lbl = if s.has_fda { "Restaurar" } else { "Ver en Finder" }
+                    styled_button(mut v, "act", lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.is_moving_trash() }, t.card, pal.text, .Some(t.hairline), s.theme, .RestoreHistoryItem(idx))
+                }
+            }
+        }
+    }
+}
+
+priv fn parent_label(path: str, home: str) -> str {
+    let parts = path.split("/")
+    if parts.len() <= 2 { return "tu Mac" }
+    let parent_parts: Vec<str> = []
+    for i in 0..(parts.len() - 1) { parent_parts.push(parts[i].clone()) }
+    let dir = std.text.join(parent_parts, "/")
+    if dir == "" { return "tu Mac" }
+    let (name, _) = folder_display(dir, last_component(dir), home, std.Map.new())
+    name
 }

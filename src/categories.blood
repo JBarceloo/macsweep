@@ -37,10 +37,10 @@ pub fn DiskCategory.ix(c: DiskCategory) -> u64 {
 pub fn DiskCategory.label(c: DiskCategory) -> str {
     match c {
         .Apps => "Aplicaciones"
-        .Personal => "Tus archivos"
+        .Personal => "Archivos personales"
         .AppData => "Datos de apps"
         .OtherUsers => "Otros usuarios"
-        .SystemTech => "Sistema"
+        .SystemTech => "Sistema y técnicos"
         .Trash => "Papelera"
     }
 }

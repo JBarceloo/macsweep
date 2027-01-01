@@ -18,17 +18,17 @@ pub fn Section.label(s: Section) -> str {
         .Overview => "Resumen"
         .Explorer => "Explorador"
         .Caches => "Limpieza"
-        .Uninstaller => "Desinstalar"
+        .Uninstaller => "Desinstalar apps"
         .History => "Historial"
     }
 }
 
 pub fn Section.symbol(s: Section) -> str {
     match s {
-        .Overview => "chart.pie"
+        .Overview => "house"
         .Explorer => "folder"
         .Caches => "sparkles"
-        .Uninstaller => "square.grid.2x2"
+        .Uninstaller => "square.grid.3x3"
         .History => "clock.arrow.circlepath"
     }
 }
@@ -139,7 +139,8 @@ pub enum Job {
     PrepareTrash { gen: u64, items: Vec<TrashRequest> }
     ExecuteTrash { gen: u64, plan: Vec<PlannedItem>, skipped_running: Vec<str> }
     RestoreTrash { gen: u64, moved: Vec<MovedRecord> }
-    CheckTrashEmptied { moved: Vec<MovedRecord> }
+    CheckTrashEmptied { gen: u64, moved: Vec<MovedRecord> }
+    CheckHistoryTrash { paths: Vec<str> }
     LoadInstalledApps
     PrepareUninstall { gen: u64, app: InstalledApp, mode: UninstallMode }
     ExecuteUninstall { gen: u64, plan: UninstallPlan }
@@ -177,7 +178,8 @@ pub enum Done {
     }
     TrashRestored { gen: u64, result: RestoreReport, volume: VolumeStats }
     TrashCompleted { gen: u64, report: TrashReport, volume: VolumeStats }
-    TrashEmptiedCheck { remaining: u64, unknown: u64, freed_bytes: u64, volume: VolumeStats }
+    TrashEmptiedCheck { gen: u64, remaining: u64, unknown: u64, restored: u64 = 0, freed_bytes: u64, volume: Option<VolumeStats> = .None }
+    HistoryTrashChecked { gone: Vec<str>, volume: Option<VolumeStats> = .None }
     InstalledAppsLoaded(Vec<InstalledApp>)
     UninstallPlanned { gen: u64, plan: UninstallPlan }
     UninstallRefused { gen: u64, reason: str, path: str, running: bool, duplicate: bool = false }
@@ -199,7 +201,6 @@ pub enum Msg {
     OpenFdaSettings
     UsePartialMode
     OpenTrash
-    CheckTrashEmptied
     RevealNode(u32)
     ToggleTechDetails
     DismissNotice
@@ -213,6 +214,11 @@ pub enum Msg {
     UninstallNode(u32)
     SetLargeFilter(LargeFileFilter)
     ShowMoreExplorer
+    SearchExplorer(str)
+    SetExplorerMinBytes(u64)
+    InspectExplorerNode(u32)
+    ToggleSectionDetails
+    RestoreHistoryItem(u64)
     // Selección y limpieza
     QuickCleanSafe
     ToggleItem(u32)
@@ -349,13 +355,22 @@ pub struct AppState {
     pub explorer_node: u32 = 0
     pub large_filter: LargeFileFilter = .All
     pub explorer_limit: u64 = 60
+    pub explorer_search: str = ""
+    pub explorer_min_bytes: u64 = 0
+    pub explorer_inspected: u32 = 0
+    pub freed_today_bytes: u64 = 0
     /// Lo marcado para mover, sea caché o archivo propio: se conserva al cambiar de sección.
     pub selection: std.Set<u32> = std.Set.new()
     pub trash_ui: TrashUiState = .Idle
     /// Copia de lo último que se movió, para poder deshacerlo sin volver a analizar.
     pub last_moved: Vec<RemovedTree> = []
     pub restoring: Vec<MovedRecord> = []
-    pub trash_opened: bool = false
+    pub trash_watch_gen: u64 = 0
+    pub trash_check_in_flight: bool = false
+    pub trash_check_last_ms: u64 = 0
+    pub trash_unverifiable: bool = false
+    pub history_watch_in_flight: bool = false
+    pub history_watch_last_ms: u64 = 0
     pub show_trash_details: bool = false
     /// Los archivos más pesados que se pueden borrar (Resumen).
     pub heavy_files: Vec<u32> = []
@@ -582,10 +597,11 @@ pub fn AppState.trigger_scan(mut s: AppState) {
     s.explorer_node = 0
     s.explorer_category = .None
     s.explorer_limit = 60
+    s.explorer_inspected = 0
     s.selection = std.Set.new()
     s.heavy_files = []
     s.last_moved = []
-    s.trash_ui = .Idle
+    s.set_trash_ui(.Idle)
     s.pending_jobs.push(.StartScan {
         gen
         root: real_root("/")
@@ -616,12 +632,61 @@ pub fn AppState.selection_summary(s: AppState) -> (u64, u64) {
     (nodes.len(), bytes)
 }
 
+/// Cada cuánto (ms) se comprueba en segundo plano si se vació la Papelera.
+pub const TRASH_POLL_MS: u64 = 1000
+
+priv fn AppState.reset_trash_watch(mut s: AppState) {
+    s.trash_watch_gen += 1
+    s.trash_check_in_flight = false
+    s.trash_check_last_ms = 0
+    s.trash_unverifiable = false
+}
+
+priv fn AppState.set_trash_ui(mut s: AppState, move next: TrashUiState) {
+    s.trash_ui = move next
+    s.reset_trash_watch()
+}
+
+/// Comprueba automáticamente si lo que está en la Papelera ya se vació, sin pedir clic.
+pub fn AppState.poll_trash(mut s: AppState, now_ms: u64) {
+    let active_paths: std.Set<str> = std.Set.new()
+    if s.trash_ui is .InTrash(report) {
+        for m in report.moved {
+            if m.trash_path != "" { let _ = active_paths.insert(m.trash_path.clone()) }
+        }
+        if !report.moved.is_empty() && !s.trash_check_in_flight && !s.trash_unverifiable {
+            if s.trash_check_last_ms == 0 || now_ms >= s.trash_check_last_ms + TRASH_POLL_MS {
+                s.trash_check_last_ms = now_ms
+                s.trash_check_in_flight = true
+                s.pending_jobs.push(.CheckTrashEmptied { gen: s.trash_watch_gen, moved: report.moved.clone() })
+            }
+        }
+    }
+    if s.section == .History && !s.history_loading && !s.history_watch_in_flight {
+        if s.history_watch_last_ms == 0 || now_ms >= s.history_watch_last_ms + TRASH_POLL_MS {
+            let paths: Vec<str> = []
+            let seen: std.Set<str> = std.Set.new()
+            for h in s.history {
+                if h.state == .InTrash && h.trash_path != "" && !active_paths.contains(h.trash_path) && seen.insert(h.trash_path.clone()) {
+                    paths.push(h.trash_path.clone())
+                }
+            }
+            if !paths.is_empty() {
+                s.history_watch_last_ms = now_ms
+                s.history_watch_in_flight = true
+                s.pending_jobs.push(.CheckHistoryTrash { paths })
+            }
+        }
+    }
+}
+
 pub fn AppState.apply_done(mut s: AppState, move done: Done) {
     match move done {
         .SystemInfo { theme, has_fda, volume, snapshots } => {
             let gained_fda = !s.has_fda && has_fda
             s.theme = theme
             s.has_fda = has_fda
+            if has_fda { s.trash_unverifiable = false }
             s.account.stats = volume
             s.account.local_snapshots = snapshots
             s.loading = false
@@ -672,7 +737,7 @@ pub fn AppState.apply_done(mut s: AppState, move done: Done) {
         .PlanPrepared { gen, plan, skipped_running } => {
             if gen != s.scan_gen || !(s.trash_ui is .Preparing) { return }
             if plan.is_empty() {
-                s.trash_ui = .Idle
+                s.set_trash_ui(.Idle)
                 if !skipped_running.is_empty() {
                     s.notice = "Lo que has marcado es de apps que están abiertas. Ciérralas y vuelve a intentarlo."
                 } else {
@@ -680,7 +745,7 @@ pub fn AppState.apply_done(mut s: AppState, move done: Done) {
                 }
                 return
             }
-            s.trash_ui = .Moving
+            s.set_trash_ui(.Moving)
             s.pending_jobs.push(.ExecuteTrash { gen, plan, skipped_running })
         }
         .TrashRestored { gen, result, volume } => {
@@ -695,7 +760,7 @@ pub fn AppState.apply_done(mut s: AppState, move done: Done) {
             }
             if s.section == .History { s.load_history() }
             if result.failures.is_empty() {
-                s.trash_ui = .Idle
+                s.set_trash_ui(.Idle)
                 s.notice = if result.restored.len() == 1 { "Listo: ha vuelto a su sitio." } else { "Listo: los ${result.restored.len()} elementos han vuelto a su sitio." }
             } else {
                 // Lo que no se pudo devolver sigue en la Papelera, con su motivo.
@@ -710,7 +775,7 @@ pub fn AppState.apply_done(mut s: AppState, move done: Done) {
                         }
                     }
                 }
-                s.trash_ui = .InTrash(move left)
+                s.set_trash_ui(.InTrash(move left))
             }
             s.restoring = []
             if s.pending_rescan || gen != s.scan_gen {
@@ -722,7 +787,6 @@ pub fn AppState.apply_done(mut s: AppState, move done: Done) {
             s.account.stats = volume
             let uninstall = report.app_name != ""
             s.last_moved = []
-            s.trash_opened = false
             s.show_trash_details = false
             if gen == s.scan_gen {
                 if !uninstall { s.selection = std.Set.new() }
@@ -759,25 +823,59 @@ pub fn AppState.apply_done(mut s: AppState, move done: Done) {
                 s.loading_apps = true
                 s.pending_jobs.push(.LoadInstalledApps)
             }
-            s.trash_ui = .InTrash(move report)
+            s.set_trash_ui(.InTrash(move report))
             if s.pending_rescan || gen != s.scan_gen {
                 s.pending_rescan = false
                 s.trigger_scan()
             }
         }
-        .TrashEmptiedCheck { remaining, unknown, freed_bytes, volume } => {
-            s.account.stats = volume
-            if remaining > 0 {
-                s.notice = "Los archivos siguen en la Papelera. Vacíala en Finder y vuelve a comprobar."
-            } else if freed_bytes > 0 {
+        .TrashEmptiedCheck { gen, remaining, unknown, restored, freed_bytes, volume } => {
+            if gen != s.trash_watch_gen { return }
+            s.trash_check_in_flight = false
+            if !(s.trash_ui is .InTrash(_)) { return }
+            if volume is .Some(v) && v.is_valid() { s.account.stats = v }
+            if remaining > 0 { return }
+            if freed_bytes > 0 {
                 s.freed_from_uninstall = s.shows_uninstall_result()
-                s.trash_ui = .Freed { bytes: freed_bytes }
+                s.freed_today_bytes += freed_bytes
+                s.set_trash_ui(.Freed { bytes: freed_bytes })
                 s.last_moved = []
                 s.disk.drop_from_trash(freed_bytes, s.home)
                 s.after_tree_change()
+                if s.section == .History { s.load_history() }
                 s.notice = if unknown > 0 { "No sabemos dónde quedaron $unknown elemento(s): no se cuentan como liberados." } else { "" }
-            } else {
-                s.notice = "No podemos comprobar dónde quedaron $unknown elemento(s), así que no se cuentan como liberados. Revisa la Papelera en Finder."
+            } else if restored > 0 && unknown == 0 {
+                let put_any = false
+                for tree in s.last_moved {
+                    if s.disk.put_back(tree, s.home) { put_any = true }
+                }
+                s.last_moved = []
+                if put_any { s.after_tree_change() }
+                s.set_trash_ui(.Idle)
+                if s.section == .History { s.load_history() }
+                s.notice = if restored == 1 { "Volvió a su sitio desde Finder." } else { "Volvieron a su sitio desde Finder." }
+            } else if unknown > 0 {
+                // Sin permiso para inspeccionar la Papelera o sin ruta conocida: no se asume liberado (A3).
+                s.trash_unverifiable = true
+            }
+        }
+        .HistoryTrashChecked { gone, volume } => {
+            s.history_watch_in_flight = false
+            if gone.is_empty() { return }
+            if volume is .Some(v) && v.is_valid() { s.account.stats = v }
+            let gone_set: std.Set<str> = std.Set.new()
+            for p in gone { let _ = gone_set.insert(p.clone()) }
+            let dropped: u64 = 0
+            for i in 0..s.history.len() {
+                if s.history[i].state == .InTrash && gone_set.contains(s.history[i].trash_path) {
+                    s.history[i].state = .Gone
+                    dropped += s.history[i].bytes
+                }
+            }
+            if dropped > 0 && s.scan_done {
+                s.freed_today_bytes += dropped
+                s.disk.drop_from_trash(dropped, s.home)
+                s.after_tree_change()
             }
         }
         .InstalledAppsLoaded(apps) => {
@@ -795,11 +893,13 @@ pub fn AppState.apply_done(mut s: AppState, move done: Done) {
         .UninstallPlanned { gen, plan } => {
             if gen != s.scan_gen || !(s.trash_ui is .Preparing) { return }
             s.show_confirm_details = false
-            s.trash_ui = .ConfirmingUninstall { gen, plan }
+            s.set_trash_ui(.ConfirmingUninstall { gen, plan })
         }
         .HistoryLoaded { items, failed } => {
             s.history_loading = false
             s.history_failed = failed
+            s.history_watch_in_flight = false
+            s.history_watch_last_ms = 0
             s.history = move items
         }
         .UninstallRefused { gen, reason, path, running, duplicate } => {
@@ -814,7 +914,7 @@ pub fn AppState.apply_done(mut s: AppState, move done: Done) {
                     if s.installed_apps[i].path == path { s.installed_apps[i].is_running = true }
                 }
             }
-            s.trash_ui = .Idle
+            s.set_trash_ui(.Idle)
             s.notice = reason
         }
         .AppCloseResult { path, message } => {
@@ -911,13 +1011,7 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
             s.trigger_scan()
         }
         .OpenTrash => {
-            s.trash_opened = true
             s.pending_jobs.push(.OpenTrash)
-        }
-        .CheckTrashEmptied => {
-            if s.trash_ui is .InTrash(report) {
-                s.pending_jobs.push(.CheckTrashEmptied { moved: report.moved.clone() })
-            }
         }
         .RevealNode(node) => {
             if node.to_u64() < s.disk.nodes.len() && s.disk.nodes[node.to_u64()].seen {
@@ -965,7 +1059,7 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
             s.selected_app_path = path
             s.uninstall_mode = .DeleteAll
             s.section = .Uninstaller
-            if s.shows_uninstall_result() { s.trash_ui = .Idle }
+            if s.shows_uninstall_result() { s.set_trash_ui(.Idle) }
             if s.installed_apps.is_empty() && !s.loading_apps {
                 s.loading_apps = true
                 s.pending_jobs.push(.LoadInstalledApps)
@@ -977,6 +1071,43 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
         }
         .ShowMoreExplorer => {
             s.explorer_limit += 60
+        }
+        .SearchExplorer(text) => {
+            s.explorer_search = text
+            s.explorer_limit = 60
+            if s.section == .Overview && s.explorer_search.trim() != "" {
+                s.section = .Explorer
+                s.explorer_tab = .Folders
+            }
+        }
+        .SetExplorerMinBytes(min_bytes) => {
+            s.explorer_min_bytes = min_bytes
+            s.explorer_limit = 60
+        }
+        .InspectExplorerNode(node) => {
+            s.explorer_inspected = node
+        }
+        .ToggleSectionDetails => {
+            match s.section {
+                .Overview => s.show_tech_details = !s.show_tech_details
+                .Explorer => s.show_explorer_paths = !s.show_explorer_paths
+                .Caches => s.show_tech_details = !s.show_tech_details
+                .Uninstaller => s.show_app_details = !s.show_app_details
+                .History => s.show_history_details = !s.show_history_details
+            }
+        }
+        .RestoreHistoryItem(i) => {
+            if i >= s.history.len() || s.is_moving_trash() { return }
+            let h = s.history[i]
+            if h.state != .InTrash || h.trash_path == "" { return }
+            if !s.has_fda {
+                s.pending_jobs.push(.Reveal(h.trash_path.clone()))
+                return
+            }
+            let rec = MovedRecord { source_path: h.source_path.clone(), trash_path: h.trash_path.clone(), bytes: h.bytes }
+            s.restoring = [rec.clone()]
+            s.set_trash_ui(.Restoring)
+            s.pending_jobs.push(.RestoreTrash { gen: s.scan_gen, moved: [rec] })
         }
         .QuickCleanSafe => {
             if s.is_moving_trash() { return }
@@ -1020,12 +1151,13 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
                 reqs.push(move req)
             }
             if reqs.is_empty() { return }
-            s.trash_ui = .Preparing
+            s.set_trash_ui(.Preparing)
             s.pending_jobs.push(.PrepareTrash { gen: s.scan_gen, items: move reqs })
         }
         .UndoTrash => {
             if !s.can_undo() { return }
             if std.mem.replace(mut s.trash_ui, .Restoring) is .InTrash(report) {
+                s.reset_trash_watch()
                 s.notice = ""
                 s.restoring = report.moved.clone()
                 s.pending_jobs.push(.RestoreTrash { gen: s.scan_gen, moved: report.moved.clone() })
@@ -1036,7 +1168,7 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
             s.show_confirm_details = !s.show_confirm_details
         }
         .DismissTrashBanner => {
-            s.trash_ui = .Idle
+            s.set_trash_ui(.Idle)
         }
         .RefreshApps => {
             if !s.loading_apps {
@@ -1051,7 +1183,7 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
                     s.uninstall_mode = .DeleteAll
                     s.notice = ""
                 }
-                if s.shows_uninstall_result() { s.trash_ui = .Idle }
+                if s.shows_uninstall_result() { s.set_trash_ui(.Idle) }
                 s.selected_app_path = s.installed_apps[i].path.clone()
             }
         }
@@ -1083,19 +1215,19 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
                 let app = app_with_choices(s.installed_apps[i], s.app_choices)
                 let mode = effective_mode(app, s.uninstall_mode)
                 s.notice = ""
-                s.trash_ui = .Preparing
+                s.set_trash_ui(.Preparing)
                 s.pending_jobs.push(.PrepareUninstall { gen: s.scan_gen, app, mode })
             }
         }
         .CloseUninstallConfirm => {
-            if s.trash_ui is .ConfirmingUninstall { .. } { s.trash_ui = .Idle }
+            if s.trash_ui is .ConfirmingUninstall { .. } { s.set_trash_ui(.Idle) }
         }
         .ConfirmUninstall => {
             let taken = std.mem.replace(mut s.trash_ui, .Idle)
             match move taken {
                 .ConfirmingUninstall { gen, plan } => {
                     if gen != s.scan_gen { return }
-                    s.trash_ui = .Moving
+                    s.set_trash_ui(.Moving)
                     s.moving_app = plan.ident.name.clone()
                     s.pending_jobs.push(.ExecuteUninstall { gen, plan })
                 }

@@ -7,20 +7,22 @@ pub fn draw_tray(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
     let busy = s.is_moving_trash()
     let in_trash = if s.trash_ui is .InTrash(report) { report.app_name == "" } else { false }
     let freed = s.trash_ui is .Freed { .. } && !s.freed_from_uninstall
-    if !busy && count == 0 && !in_trash && !freed { return }
+    // En Limpieza el botón principal de envío ya está en la cabecera de la tarjeta.
+    let show_selection = count > 0 && s.section != .Caches
+    if !busy && !show_selection && !in_trash && !freed { return }
 
     let t = tones(s.theme)
     let st = v.style(ui.Style {
         bg: .Some(t.card)
         border_w: 1.0
-        border: .Some(tint(s.theme, pal.accent, 0.45))
-        radius: 20.0
-        pad: ui.Insets { left: 18.0, top: 10.0, right: 12.0, bottom: 10.0, specified: true }
-        shadow_blur: 18.0
+        border: .Some(t.ice_border)
+        radius: 12.0
+        pad: ui.Insets { left: 18.0, top: 11.0, right: 14.0, bottom: 11.0, specified: true }
+        shadow_blur: 16.0
         shadow_dy: 4.0
-        shadow_alpha: 0.16
+        shadow_alpha: 0.10
     })
-    v.col("tray_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 24.0, top: 6.0, right: 24.0, bottom: 16.0, specified: true } }) { mut v =>
+    v.col("tray_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 28.0, top: 6.0, right: 28.0, bottom: 16.0, specified: true } }) { mut v =>
         v.col("tray", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: st }) { mut v =>
             v.describe_live_polite()
             if busy {
@@ -31,7 +33,13 @@ pub fn draw_tray(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
                 tray_row(mut v, "${count_items(count)} · ${size_text(bytes)}", "Al vaciar la Papelera: hasta ${size_text(after)} libres", pal) { mut v =>
                     button(mut v, "clear", "Quitar", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, s.theme, .ClearSelection)
                     v.describe_label("Quitar la selección")
-                    button(mut v, "move", "Mover a la Papelera", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, s.theme, .MoveSelection)
+                    symbol_button(
+                        mut v,
+                        "move",
+                        SymbolButtonSpec { label: "Enviar a la Papelera", symbol: "trash", height: 36.0, bg: pal.accent, ink: t.on_accent },
+                        s.theme,
+                        .MoveSelection,
+                    )
                 }
             } else if s.trash_ui is .InTrash(report) {
                 draw_in_trash(s, report, pal, mut v)
@@ -47,19 +55,20 @@ pub fn draw_tray(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
 priv fn tray_row(mut v: ui.View<Msg>, title: str, sub: str, pal: ui.Theme, actions: |mut ui.View<Msg>| -> ()) {
     v.row("tray_row", ui.Box { w: .Fill, h: .Hug, min_h: 36.0, gap: 8.0, align: .Center }) { mut v =>
         v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-            v.text("t", title, text_style(mut v, 14.5, ui.FACE_SEMIBOLD, pal.text))
-            if sub != "" { v.text("s", sub, text_style(mut v, 12.0, ui.FACE_REGULAR, pal.muted)) }
+            v.text("t", title, text_style(mut v, 14.0, FONT_SEMIBOLD, pal.text))
+            if sub != "" { v.text("s", sub, text_style(mut v, 12.0, FONT_BODY, pal.muted)) }
         }
         actions(mut v)
     }
 }
 
 priv fn draw_in_trash(s: AppState, report: TrashReport, pal: ui.Theme, mut v: ui.View<Msg>) {
+    let t = tones(s.theme)
     let moved = report.moved_count > 0
     let failed = report.failures.len()
     let title = if !moved { "No se pudo mover nada" } else { "${size_text(report.moved_bytes)} en la Papelera" }
     let trouble = if report.undo_failed { "${count_items(failed)} sin devolver" } else { "${count_items(failed)} sin mover" }
-    let sub = if failed > 0 { trouble } else if s.trash_opened { "Cuando la vacíes, compruébalo aquí." } else { "Vacíala para liberar el espacio." }
+    let sub = if failed > 0 { trouble } else { "Vacíala para liberar el espacio." }
     tray_row(mut v, title, sub, pal) { mut v =>
         if failed > 0 {
             button(mut v, "why", if s.show_trash_details { "Ocultar" } else { "Ver por qué" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, s.theme, .ToggleTrashDetails)
@@ -67,10 +76,8 @@ priv fn draw_in_trash(s: AppState, report: TrashReport, pal: ui.Theme, mut v: ui
         if s.can_undo() {
             button(mut v, "undo", "Deshacer", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, s.theme, .UndoTrash)
         }
-        if moved && s.trash_opened {
-            button(mut v, "check", "Ya la vacié", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, s.theme, .CheckTrashEmptied)
-        } else if moved {
-            button(mut v, "open", "Abrir Papelera", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, s.theme, .OpenTrash)
+        if moved {
+            styled_button(mut v, "open", "Abrir Papelera", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, t.ochre, hex(0xffffffu32), .None, s.theme, .OpenTrash)
         }
         icon_button(mut v, "close", "xmark", "Cerrar", 28.0, false, s.theme, .DismissTrashBanner)
     }
@@ -78,11 +85,11 @@ priv fn draw_in_trash(s: AppState, report: TrashReport, pal: ui.Theme, mut v: ui
         let show = std.num.min(failed, 5)
         for i in 0..show {
             let f = report.failures[i]
-            paragraph(mut v, "f_$i", "${moved_name(f.path, s.app_names)}: ${f.reason}", 12.0, ui.FACE_REGULAR, pal.muted)
+            paragraph(mut v, "f_$i", "${moved_name(f.path, s.app_names)}: ${f.reason}", 12.0, FONT_BODY, pal.muted)
         }
-        if failed > show { paragraph(mut v, "f_more", "… y ${failed - show} más.", 12.0, ui.FACE_REGULAR, pal.muted) }
+        if failed > show { paragraph(mut v, "f_more", "… y ${failed - show} más.", 12.0, FONT_BODY, pal.muted) }
     }
     if !report.log_warnings.is_empty() {
-        paragraph(mut v, "log", "No se pudo guardar el historial de ${count_items(report.log_warnings.len())}.", 12.0, ui.FACE_REGULAR, pal.muted)
+        paragraph(mut v, "log", "No se pudo guardar el historial de ${count_items(report.log_warnings.len())}.", 12.0, FONT_BODY, pal.muted)
     }
 }

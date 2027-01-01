@@ -83,7 +83,7 @@ Si MacSweep detecta que no tiene *Acceso total al disco*:
 ### 3.2.1. Bandeja inferior (común a todas las secciones salvo Desinstalar)
 - Una sola selección, que se conserva al cambiar de sección. Marcar una carpeta absorbe lo marcado dentro: nada cuenta dos veces.
 - *"3 elementos · 19 GB / Al vaciar la Papelera: hasta 203 GB libres"* con **Quitar** y **Mover a la Papelera**.
-- Después: *"19 GB en la Papelera"* con **Deshacer** y **Abrir Papelera** (luego **Ya la vacié**), y los motivos de lo que no se pudo mover.
+- Después: *"19 GB en la Papelera"* con **Deshacer** y **Abrir Papelera** (detecta sola cuando se vacía), y los motivos de lo que no se pudo mover.
 - **Deshacer** devuelve el último movimiento. Comprueba que lo que hay en la Papelera es lo mismo (`dev`/`ino`) y nunca pisa algo con el mismo nombre (`renamex_np` con `RENAME_EXCL`). Necesita Acceso total al disco y no cubre las desinstalaciones.
 
 ### 3.3. Limpieza de cachés

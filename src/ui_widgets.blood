@@ -1,43 +1,63 @@
-/// Tema «Grafito» y controles propios de MacSweep. `ui.kit` fija un acento rojo y tarjetas neutras,
-/// así que aquí se dibujan con gris y menta; el rojo queda solo para confirmar una desinstalación.
-/// De paso llevan sus etiquetas para VoiceOver.
+/// Sistema visual editorial de MacSweep: papel cálido, azul marino profundo, terracota y ocre.
+/// Tipografía: Alata (headline), Instrument Sans (title/body/label) y Source Code Pro (mono).
 namespace macsweep
 
-/// Colores que `ui.Theme` no tiene.
+/// Tokens cromáticos completos para claro (fiel al diseño) y oscuro (contraparte cálida).
 pub struct Tones {
     pub bg_end: ui.Color
+    pub sidebar: ui.Color
+    pub topbar: ui.Color
+    pub inspector: ui.Color
     pub card: ui.Color
+    pub card_header: ui.Color
     pub hero_from: ui.Color
     pub hero_to: ui.Color
-    /// Texto e iconos sobre el acento.
     pub on_accent: ui.Color
-    /// Fondo de botones secundarios, casillas vacías y barras.
     pub track: ui.Color
+    pub bar_track: ui.Color
+    pub pill_bg: ui.Color
     pub hover: ui.Color
+    pub row_selected: ui.Color
     pub hairline: ui.Color
+    pub divider: ui.Color
+    // Acentos semánticos
+    pub terracotta: ui.Color
+    pub terracotta_bg: ui.Color
+    pub terracotta_border: ui.Color
+    pub terracotta_ink: ui.Color
+    pub ochre: ui.Color
+    pub ochre_bg: ui.Color
+    pub ochre_border: ui.Color
+    pub ochre_ink: ui.Color
+    pub sage: ui.Color
+    pub sage_bg: ui.Color
+    pub sage_border: ui.Color
+    pub sage_ink: ui.Color
+    pub ice_bg: ui.Color
+    pub ice_border: ui.Color
 }
 
-priv fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+pub fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 
 pub fn palette(theme: ui.tokens.Theme) -> ui.Theme {
     match theme {
-        .Dark => ui.Theme {
-            bg: hex(0x17181bu32)
-            surface: hex(0x1f2024u32)
-            border: hex(0x33353au32)
-            text: hex(0xf3f4f5u32)
-            muted: hex(0xa6a8b0u32)
-            subtle: hex(0x7b7e87u32)
-            accent: hex(0x35d6a4u32)
-        }
         .Light => ui.Theme {
-            bg: hex(0xf6f6f7u32)
-            surface: hex(0xe8e9ebu32)
-            border: hex(0xd9dadeu32)
-            text: hex(0x1b1c1fu32)
-            muted: hex(0x5f616au32)
-            subtle: hex(0x85878fu32)
-            accent: hex(0x08795au32)
+            bg: hex(0xfaf7f2u32)
+            surface: hex(0xf2ede6u32)
+            border: hex(0xddd6ccu32)
+            text: hex(0x1c1b19u32)
+            muted: hex(0x635e57u32)
+            subtle: hex(0x8c867eu32)
+            accent: hex(0x1b3b6fu32)
+        }
+        .Dark => ui.Theme {
+            bg: hex(0x161412u32)
+            surface: hex(0x1d1a17u32)
+            border: hex(0x342f2au32)
+            text: hex(0xf3efe8u32)
+            muted: hex(0xa9a197u32)
+            subtle: hex(0x7c756cu32)
+            accent: hex(0x4b7bc4u32)
         }
     }
 }
@@ -46,31 +66,74 @@ pub fn tones(theme: ui.tokens.Theme) -> Tones {
     let white = hex(0xffffffu32)
     let black = hex(0x000000u32)
     match theme {
-        .Dark => Tones {
-            bg_end: hex(0x101113u32)
-            card: hex(0x242529u32)
-            hero_from: hex(0x23574au32)
-            hero_to: hex(0x262b2eu32)
-            on_accent: hex(0x04231au32)
-            track: hex(0x3a3b41u32)
-            hover: ui.Color.with_alpha(white, 0.018)
-            hairline: hex(0x323339u32)
-        }
         .Light => Tones {
-            bg_end: hex(0xeeeff0u32)
+            bg_end: hex(0xfaf7f2u32)
+            sidebar: hex(0xf2ede6u32)
+            topbar: hex(0xfaf7f2u32)
+            inspector: hex(0xf6f2ebu32)
             card: white
-            hero_from: hex(0xc5ebddu32)
-            hero_to: hex(0xeaf1efu32)
+            card_header: hex(0xfaf8f4u32)
+            hero_from: hex(0xfaf7f2u32)
+            hero_to: hex(0xf4eee5u32)
             on_accent: white
-            track: hex(0xdfe0e4u32)
-            hover: ui.Color.with_alpha(black, 0.09)
-            hairline: hex(0xe6e7eau32)
+            track: hex(0xefeae2u32)
+            bar_track: hex(0xece6dcu32)
+            pill_bg: hex(0xf5f1eau32)
+            hover: ui.Color.with_alpha(black, 0.045)
+            row_selected: hex(0xf2f5f9u32)
+            hairline: hex(0xe0d9cfu32)
+            divider: hex(0xede7deu32)
+            terracotta: hex(0x8f4324u32)
+            terracotta_bg: hex(0xf7e6deu32)
+            terracotta_border: hex(0xe6cabcu32)
+            terracotta_ink: hex(0x8f4324u32)
+            ochre: hex(0x8b5e25u32)
+            ochre_bg: hex(0xfbf0e4u32)
+            ochre_border: hex(0xe9d2b8u32)
+            ochre_ink: hex(0x7c4a15u32)
+            sage: hex(0x1b6b44u32)
+            sage_bg: hex(0xe4f5ecu32)
+            sage_border: hex(0xbee5d1u32)
+            sage_ink: hex(0x185e3bu32)
+            ice_bg: hex(0xf3f6fau32)
+            ice_border: hex(0xc4d2e4u32)
+        }
+        .Dark => Tones {
+            bg_end: hex(0x161412u32)
+            sidebar: hex(0x1d1a17u32)
+            topbar: hex(0x181614u32)
+            inspector: hex(0x1c1916u32)
+            card: hex(0x23201du32)
+            card_header: hex(0x292521u32)
+            hero_from: hex(0x1f2530u32)
+            hero_to: hex(0x23201du32)
+            on_accent: white
+            track: hex(0x312c27u32)
+            bar_track: hex(0x332e29u32)
+            pill_bg: hex(0x2b2723u32)
+            hover: ui.Color.with_alpha(white, 0.05)
+            row_selected: hex(0x222a36u32)
+            hairline: hex(0x36312cu32)
+            divider: hex(0x2e2a25u32)
+            terracotta: hex(0xb85c38u32)
+            terracotta_bg: hex(0x38251du32)
+            terracotta_border: hex(0x5a3829u32)
+            terracotta_ink: hex(0xe69573u32)
+            ochre: hex(0xa87634u32)
+            ochre_bg: hex(0x35291bu32)
+            ochre_border: hex(0x594226u32)
+            ochre_ink: hex(0xe6b97au32)
+            sage: hex(0x2f8a5du32)
+            sage_bg: hex(0x1b3025u32)
+            sage_border: hex(0x2e5440u32)
+            sage_ink: hex(0x7fd4a7u32)
+            ice_bg: hex(0x1e2633u32)
+            ice_border: hex(0x394b66u32)
         }
     }
 }
 
-/// La tarjeta teñida con `ink`. Se mezcla aquí porque una capa translúcida saldría más clara en
-/// oscuro y más pálida en claro.
+/// La tarjeta teñida con `ink`.
 pub fn tint(theme: ui.tokens.Theme, ink: ui.Color, amount: f32) -> ui.Color {
     ui.Color.over_srgb(tones(theme).card, ink, amount)
 }
@@ -78,60 +141,106 @@ pub fn tint(theme: ui.tokens.Theme, ink: ui.Color, amount: f32) -> ui.Color {
 /// Rojo de acciones destructivas, con texto blanco encima.
 pub fn danger_fill(theme: ui.tokens.Theme) -> ui.Color {
     match theme {
-        .Dark => hex(0xc9362eu32)
-        .Light => hex(0xb3261eu32)
+        .Dark => hex(0xc93b32u32)
+        .Light => hex(0xa82a22u32)
     }
 }
 
-/// Color de cada categoría. Orden validado para daltonismo; siempre va con su nombre al lado.
+/// Colores de cada categoría fieles a la paleta editorial (marino, acero, terracota, bosque, pizarra, ocre).
 pub fn category_color(c: DiskCategory, theme: ui.tokens.Theme) -> ui.Color {
     let rgb: u32 = match theme {
         .Light => match c {
-            .Apps => 0x0b9e76u32
-            .Personal => 0x4f58ceu32
-            .AppData => 0xcc921au32
-            .OtherUsers => 0x1b8fc4u32
-            .SystemTech => 0xcf4431u32
-            .Trash => 0xa94fc4u32
+            .Apps => 0x1b3b6fu32
+            .Personal => 0x45699eu32
+            .AppData => 0x9b4827u32
+            .OtherUsers => 0x224b3au32
+            .SystemTech => 0x525760u32
+            .Trash => 0x8b5e25u32
         }
         .Dark => match c {
-            .Apps => 0x0fae84u32
-            .Personal => 0x6470eau32
-            .AppData => 0xbd8a14u32
-            .OtherUsers => 0x1f9fd6u32
-            .SystemTech => 0xdd5a45u32
-            .Trash => 0xc56fddu32
+            .Apps => 0x4b7bc4u32
+            .Personal => 0x6f94c9u32
+            .AppData => 0xcf6e48u32
+            .OtherUsers => 0x478a6du32
+            .SystemTech => 0x7d8491u32
+            .Trash => 0xc48b45u32
         }
     }
     hex(rgb)
 }
 
-/// Grises para lo que no es una categoría tuya: macOS y lo no identificado.
-pub fn macos_color(theme: ui.tokens.Theme) -> ui.Color { hex(if theme is .Dark { 0x8496a0u32 } else { 0x66757du32 }) }
+/// Tonos neutros para macOS sistema y lo no identificado.
+pub fn macos_color(theme: ui.tokens.Theme) -> ui.Color {
+    hex(if theme is .Dark { 0x4a4640u32 } else { 0xdad4cau32 })
+}
 
-pub fn unknown_color(theme: ui.tokens.Theme) -> ui.Color { hex(if theme is .Dark { 0x5d6970u32 } else { 0xa9b3b7u32 }) }
+pub fn unknown_color(theme: ui.tokens.Theme) -> ui.Color {
+    hex(if theme is .Dark { 0x7a818cu32 } else { 0x7c848fu32 })
+}
 
 pub fn category_symbol(c: DiskCategory) -> str {
     match c {
-        .Apps => "square.grid.2x2.fill"
-        .Personal => "folder.fill"
-        .AppData => "cylinder.split.1x2.fill"
-        .OtherUsers => "person.2.fill"
-        .SystemTech => "desktopcomputer"
-        .Trash => "trash.fill"
+        .Apps => "square.grid.2x2"
+        .Personal => "folder"
+        .AppData => "internaldrive"
+        .OtherUsers => "person.2"
+        .SystemTech => "gearshape"
+        .Trash => "trash"
+    }
+}
+
+/// Traduce `ui.FACE_*` heredados a las tipografías registradas (Instrument Sans / Source Code Pro).
+priv fn resolve_face(face: u8) -> u8 {
+    if face >= ui.FACE_USER { return face }
+    match face {
+        ui.FACE_MEDIUM => FONT_MEDIUM
+        ui.FACE_SEMIBOLD => FONT_SEMIBOLD
+        ui.FACE_BOLD => FONT_BOLD
+        ui.FACE_MONO | ui.FACE_TABULAR_MONO => FONT_MONO
+        _ => FONT_BODY
     }
 }
 
 pub fn text_style(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
     v.style(ui.Style {
         color: .Some(color)
-        font: ui.Font { size_pt: size, face, explicit_face: true }
+        font: ui.Font { size_pt: size, face: resolve_face(face), explicit_face: true }
     })
 }
 
-/// Texto de ancho fijo alineado a la derecha: las cifras quedan en columna.
+pub fn headline_style(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(color)
+        font: ui.Font { size_pt: size, face: FONT_HEADLINE, explicit_face: true, line_height: size * 1.18 }
+    })
+}
+
+pub fn mono_style(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    let f = if face >= FONT_MONO { face }
+        else if face == ui.FACE_BOLD { FONT_MONO_BOLD }
+        else if face == ui.FACE_SEMIBOLD { FONT_MONO_SEMIBOLD }
+        else if face == ui.FACE_MEDIUM { FONT_MONO_MEDIUM }
+        else { FONT_MONO }
+    v.style(ui.Style {
+        color: .Some(color)
+        font: ui.Font { size_pt: size, face: f, explicit_face: true }
+    })
+}
+
+/// Texto de ancho fijo alineado a la derecha.
 pub fn right_text(mut v: ui.View<Msg>, key: str, text: str, w: f32, size: f32, face: u8, color: ui.Color) {
-    let st = v.style(ui.Style { color: .Some(color), font: ui.Font.aligned(size, face, .Right) })
+    let st = v.style(ui.Style { color: .Some(color), font: ui.Font.aligned(size, resolve_face(face), .Right) })
+    v.text_box(key, text, .Fixed(w), .Hug, st)
+}
+
+/// Cifra monoespaciada (Source Code Pro) alineada a la derecha.
+pub fn right_mono(mut v: ui.View<Msg>, key: str, text: str, w: f32, size: f32, face: u8, color: ui.Color) {
+    let f = if face >= FONT_MONO { face }
+        else if face == ui.FACE_BOLD { FONT_MONO_BOLD }
+        else if face == ui.FACE_SEMIBOLD { FONT_MONO_SEMIBOLD }
+        else if face == ui.FACE_MEDIUM { FONT_MONO_MEDIUM }
+        else { FONT_MONO }
+    let st = v.style(ui.Style { color: .Some(color), font: ui.Font.aligned(size, f, .Right) })
     v.text_box(key, text, .Fixed(w), .Hug, st)
 }
 
@@ -140,30 +249,61 @@ pub fn paragraph(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, 
     v.text_box(key, text, .Fill, .Hug, text_style(mut v, size, face, color))
 }
 
-/// Botón cápsula. Principal: menta; destructivo: rojo; secundario: gris; discreto: sin fondo.
+/// Titular en Alata con salto de línea natural.
+pub fn headline(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color) {
+    v.text_box(key, text, .Fill, .Hug, headline_style(mut v, size, color))
+}
+
+/// Separador horizontal fino (1 pt).
+pub fn hdivider(mut v: ui.View<Msg>, key: str, theme: ui.tokens.Theme) {
+    let st = v.style(ui.Style { bg: .Some(tones(theme).divider) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: st })
+    v.decorative()
+}
+
+/// Separador vertical fino (1 pt).
+pub fn vdivider(mut v: ui.View<Msg>, key: str, theme: ui.tokens.Theme) {
+    let st = v.style(ui.Style { bg: .Some(tones(theme).hairline) })
+    v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fill, style: st })
+    v.decorative()
+}
+
+/// Botón estándar del sistema: primario en azul marino, secundario blanco con borde fino,
+/// peligro en carmesí y discreto sin fondo.
 pub fn button(mut v: ui.View<Msg>, key: str, label: str, spec: ui.kit.ButtonStyle, theme: ui.tokens.Theme, move msg: Msg) {
     let pal = palette(theme)
     let t = tones(theme)
-    let (bg, ink): (ui.Color, ui.Color) = match spec.kind {
-        .Primary => (pal.accent, t.on_accent)
-        .Danger => (danger_fill(theme), hex(0xffffffu32))
-        .Secondary => (t.track, pal.text)
-        .Ghost => (ui.Color.clear(), pal.muted)
+    let (bg, ink, border): (ui.Color, ui.Color, Option<ui.Color>) = match spec.kind {
+        .Primary => (pal.accent, t.on_accent, .None)
+        .Danger => (danger_fill(theme), hex(0xffffffu32), .None)
+        .Secondary => (t.card, pal.text, .Some(t.hairline))
+        .Ghost => (ui.Color.clear(), pal.muted, .None)
     }
-    capsule(mut v, key, label, spec, bg, ink, theme, move msg)
+    styled_button(mut v, key, label, spec, bg, ink, border, theme, move msg)
 }
 
-/// El dibujo de `button` con colores a medida (p. ej. sobre la tarjeta de acento).
-pub fn capsule(mut v: ui.View<Msg>, key: str, label: str, spec: ui.kit.ButtonStyle, bg: ui.Color, ink: ui.Color, theme: ui.tokens.Theme, move msg: Msg) {
+/// Botón redondeado (radio 8 pt) con colores y borde personalizables.
+pub fn styled_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    spec: ui.kit.ButtonStyle,
+    bg: ui.Color,
+    ink: ui.Color,
+    border: Option<ui.Color>,
+    theme: ui.tokens.Theme,
+    move msg: Msg,
+) {
     let small = spec.size == .Sm
-    let h: f32 = if small { 28.0 } else { 34.0 }
+    let h: f32 = if small { 30.0 } else { 36.0 }
     let pad = ui.Insets.xy(if small { 12.0 } else { 16.0 }, if small { 5.0 } else { 7.0 })
     let strong = spec.kind is .Primary || spec.kind is .Danger
-    let font = ui.Font.aligned(if small { 12.0 } else { 13.0 }, if strong { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+    let font = ui.Font.aligned(if small { 12.0 } else { 13.0 }, if strong { FONT_SEMIBOLD } else { FONT_MEDIUM }, .Center)
     let w: ui.Sizing = if spec.fill { .Fill } else { .Hug }
+    let bw: f32 = if border is .Some(_) { 1.0 } else { 0.0 }
     if spec.disabled {
         let _ = move msg
-        let st = v.style(ui.Style { bg: .Some(bg), corners: .Capsule, pad, opacity: 0.45 })
+        let st = v.style(ui.Style { bg: .Some(bg), border_w: bw, border, radius: 8.0, pad, opacity: 0.45 })
         v.row(key, ui.Box { style: st, w, h: .Fixed { pt: h }, align: .Center }) { mut v =>
             v.describe(ui.DISABLED, "")
             let label_st = v.style(ui.Style { font, color: .Some(ink) })
@@ -172,20 +312,102 @@ pub fn capsule(mut v: ui.View<Msg>, key: str, label: str, spec: ui.kit.ButtonSty
         return
     }
     let id = v.scope_id().child(key)
-    // Los fondos transparentes ganan un velo; los sólidos se acercan a su tinta.
-    let hover = if strong { ui.Color.over_srgb(bg, ink, 0.10) } else { tint(theme, ink, 0.18) }
-    let press = if strong { ui.Color.over_srgb(bg, ink, 0.20) } else { tint(theme, ink, 0.26) }
+    let hover = if strong { ui.Color.over_srgb(bg, hex(0x000000u32), 0.12) } else { tones(theme).pill_bg }
+    let press = if strong { ui.Color.over_srgb(bg, hex(0x000000u32), 0.22) } else { tones(theme).track }
     let st = v.style(ui.Style {
         font
         bg: .Some(bg)
         hover_bg: .Some(hover)
         pressed_bg: .Some(press)
+        border_w: bw
+        border
         color: .Some(ink)
-        corners: .Capsule
+        radius: 8.0
         pad
         focus_for: id
     })
     v.button_box(key, label, w, .Fixed { pt: h }, st, move msg)
+}
+
+/// Alias para botones con colores a medida (terracota, ocre, marino…).
+pub fn capsule(mut v: ui.View<Msg>, key: str, label: str, spec: ui.kit.ButtonStyle, bg: ui.Color, ink: ui.Color, theme: ui.tokens.Theme, move msg: Msg) {
+    styled_button(mut v, key, label, spec, bg, ink, .None, theme, move msg)
+}
+
+/// Configuración de botón con símbolo SF.
+pub struct SymbolButtonSpec {
+    pub label: str
+    pub symbol: str
+    pub trailing: bool = false
+    pub height: f32 = 34.0
+    pub bg: ui.Color
+    pub ink: ui.Color
+    pub border: Option<ui.Color> = .None
+    pub disabled: bool = false
+}
+
+/// Botón con icono SF Symbol opcional (a izquierda o derecha) y colores a medida.
+pub fn symbol_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    spec: SymbolButtonSpec,
+    theme: ui.tokens.Theme,
+    move msg: Msg,
+) {
+    let bw: f32 = if spec.border is .Some(_) { 1.0 } else { 0.0 }
+    let hover = if spec.border is .Some(_) { tones(theme).pill_bg } else { ui.Color.over_srgb(spec.bg, hex(0x000000u32), 0.12) }
+    let press = if spec.border is .Some(_) { tones(theme).track } else { ui.Color.over_srgb(spec.bg, hex(0x000000u32), 0.22) }
+    let st = v.style(ui.Style {
+        bg: .Some(spec.bg)
+        hover_bg: if spec.disabled { .Some(spec.bg) } else { .Some(hover) }
+        pressed_bg: if spec.disabled { .Some(spec.bg) } else { .Some(press) }
+        border_w: bw
+        border: spec.border
+        radius: 8.0
+        pad: ui.Insets.xy(14.0, 0.0)
+        opacity: if spec.disabled { 0.48 } else { 1.0 }
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(spec.height), gap: 7.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        if spec.disabled {
+            let _ = move msg
+            v.describe(ui.DISABLED, "")
+        } else {
+            v.on_click(move msg)
+        }
+        v.describe_label(spec.label)
+        if !spec.trailing && spec.symbol != "" {
+            v.system_symbol("ico", spec.symbol, 14.0, 12.0, 2, .Color { color: spec.ink })
+            v.decorative()
+        }
+        v.text("lbl", spec.label, text_style(mut v, if spec.height <= 30.0 { 12.0 } else { 13.0 }, FONT_SEMIBOLD, spec.ink))
+        if spec.trailing && spec.symbol != "" {
+            v.system_symbol("ico", spec.symbol, 14.0, 12.0, 2, .Color { color: spec.ink })
+            v.decorative()
+        }
+    }
+}
+
+/// Filtro cápsula (activo en marino, inactivo en tarjeta blanca con borde).
+pub fn filter_pill(mut v: ui.View<Msg>, key: str, label: str, active: bool, theme: ui.tokens.Theme, move msg: Msg) {
+    let pal = palette(theme)
+    let t = tones(theme)
+    let bg = if active { pal.accent } else { t.card }
+    let ink = if active { t.on_accent } else { pal.text }
+    let hover = if active { ui.Color.over_srgb(pal.accent, hex(0x000000u32), 0.1) } else { t.pill_bg }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        border_w: if active { 0.0 } else { 1.0 }
+        border: if active { .None } else { .Some(t.hairline) }
+        corners: .Capsule
+        pad: ui.Insets.xy(11.0, 0.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(27.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.describe_label(label)
+        v.text("l", label, text_style(mut v, 11.5, if active { FONT_SEMIBOLD } else { FONT_MEDIUM }, ink))
+    }
 }
 
 /// Botón redondo solo con un símbolo; `spoken` es su nombre para VoiceOver.
@@ -193,9 +415,11 @@ pub fn icon_button(mut v: ui.View<Msg>, key: str, symbol: str, spoken: str, size
     let pal = palette(theme)
     let t = tones(theme)
     let st = v.style(ui.Style {
-        bg: if filled { .Some(t.track) } else { .None }
-        hover_bg: .Some(tint(theme, pal.text, 0.16))
-        corners: .Circle
+        bg: if filled { .Some(t.card) } else { .None }
+        hover_bg: .Some(t.pill_bg)
+        border_w: if filled { 1.0 } else { 0.0 }
+        border: if filled { .Some(t.hairline) } else { .None }
+        radius: 8.0
     })
     v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style: st }) { mut v =>
         v.on_click(move msg)
@@ -205,27 +429,28 @@ pub fn icon_button(mut v: ui.View<Msg>, key: str, symbol: str, spoken: str, size
     }
 }
 
-/// Dibujo de una casilla de 17 pt; quien la usa pone la acción y la etiqueta.
+/// Casilla circular de 18 pt estilo editorial (marino con check blanco al marcar).
 priv fn tick_mark(mut v: ui.View<Msg>, key: str, checked: bool, dim: bool, theme: ui.tokens.Theme) {
     let pal = palette(theme)
+    let t = tones(theme)
     let st = v.style(ui.Style {
-        radius: 5.5
+        corners: .Circle
         border_w: if checked { 0.0 } else { 1.4 }
-        border: if checked { .None } else { .Some(pal.subtle) }
-        bg: if checked { .Some(pal.accent) } else { .None }
+        border: if checked { .None } else { .Some(t.hairline) }
+        bg: if checked { .Some(pal.accent) } else { .Some(t.card) }
         opacity: if dim { 0.5 } else { 1.0 }
     })
-    v.stack(key, ui.Box { style: st, w: .Fixed(17.0), h: .Fixed(17.0) }) { mut v =>
+    v.stack(key, ui.Box { style: st, w: .Fixed(18.0), h: .Fixed(18.0) }) { mut v =>
         v.decorative()
         let mark_st = v.style(ui.Style { opacity: if checked { 1.0 } else { 0.0 } })
-        v.system_symbol_styled("mark", "checkmark", 17.0, 10.5, 3, .Color { color: tones(theme).on_accent }, mark_st)
+        v.system_symbol_styled("mark", "checkmark", 18.0, 9.5, 3, .Color { color: t.on_accent }, mark_st)
     }
 }
 
 /// Casilla suelta para el principio de una fila. `.None` en `msg`: marcada por la carpeta que la contiene.
 pub fn tick(mut v: ui.View<Msg>, key: str, spoken: str, checked: bool, theme: ui.tokens.Theme, move msg: Option<Msg>) {
     let hit = v.style(ui.Style { radius: 8.0 })
-    v.row(key, ui.Box { w: .Fixed(27.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: hit }) { mut v =>
+    v.row(key, ui.Box { w: .Fixed(26.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: hit }) { mut v =>
         let locked = msg is .None
         if move msg is .Some(m) { v.on_click(move m) } else { v.describe(ui.DISABLED, "") }
         v.describe_switch(checked)
@@ -236,12 +461,12 @@ pub fn tick(mut v: ui.View<Msg>, key: str, spoken: str, checked: bool, theme: ui
 
 /// Casilla con texto. `spoken` es lo que lee VoiceOver (nombre y tamaño), no solo el texto visible.
 pub fn checkbox(mut v: ui.View<Msg>, key: str, label: str, spoken: str, checked: bool, move msg: Msg, theme: ui.tokens.Theme) {
-    v.row(key, ui.Box { w: .Fill, h: .Fixed(28.0), gap: 9.0, align: .Center }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(28.0), gap: 10.0, align: .Center }) { mut v =>
         v.on_click(move msg)
         v.describe_switch(checked)
         v.describe_label(spoken)
         tick_mark(mut v, "box", checked, false, theme)
-        v.text("label", label, text_style(mut v, 13.0, ui.FACE_REGULAR, palette(theme).text))
+        v.text("label", label, text_style(mut v, 13.0, FONT_MEDIUM, palette(theme).text))
         v.decorative()
     }
 }
@@ -256,11 +481,11 @@ pub fn meter(mut v: ui.View<Msg>, key: str, w: ui.Sizing, value: f32, color: ui.
     } else {
         [.Fr { n: part }, .Fr { n: 1.0 - part }]
     }
-    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(tones(theme).track), clip_children: true })
-    v.grid(key, ui.Box { w, h: .Fixed { pt: 6.0 }, style: st }, cols) { mut v =>
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(tones(theme).bar_track), clip_children: true })
+    v.grid(key, ui.Box { w, h: .Fixed { pt: 6.5 }, style: st }, cols) { mut v =>
         let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(color), opacity: if part > 0.0 { 1.0 } else { 0.0 } })
-        v.col("fill", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, style: fill }) { mut _v => }
-        v.spacer("rest", .Fill, .Fixed { pt: 6.0 })
+        v.col("fill", ui.Box { w: .Fill, h: .Fixed { pt: 6.5 }, style: fill }) { mut _v => }
+        v.spacer("rest", .Fill, .Fixed { pt: 6.5 })
     }
     v.describe_range(part, 0.0, 1.0)
     v.describe_label(spoken)
@@ -282,7 +507,7 @@ pub struct StorageSegment {
     pub open: Option<Msg>
 }
 
-/// Barra única de todo el disco, un color por categoría; el hueco final es el espacio libre.
+/// Barra segmentada limpia de todo el disco (12 pt de alto, esquinas redondeadas).
 /// Devuelve el tramo que está bajo el puntero.
 pub fn storage_bar(mut v: ui.View<Msg>, key: str, segments: Vec<StorageSegment>, total: u64, spoken: str, theme: ui.tokens.Theme) -> Option<u64> {
     if total == 0 { return .None }
@@ -291,26 +516,25 @@ pub fn storage_bar(mut v: ui.View<Msg>, key: str, segments: Vec<StorageSegment>,
     let used: f32 = 0.0
     for i in 0..segments.len() {
         if segments[i].bytes == 0 { continue }
-        // Los tramos diminutos conservan un ancho visible.
-        let part = std.num.max((segments[i].bytes.to_f64() / total.to_f64()).to_f32(), 0.006)
+        let part = std.num.max((segments[i].bytes.to_f64() / total.to_f64()).to_f32(), 0.008)
         used += part
         cols.push(.Fr { n: part })
         shown.push(i)
     }
     cols.push(.Fr { n: std.num.max(1.0 - used, 0.0001) })
     let over: Option<u64> = .None
-    let st = v.style(ui.Style { radius: 9.0, clip_children: true, bg: .Some(ui.Color.with_alpha(palette(theme).bg, 0.5)) })
-    v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 2.0, style: st }, cols) { mut v =>
+    let st = v.style(ui.Style { radius: 6.0, clip_children: true, bg: .Some(tones(theme).bar_track) })
+    v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: 12.0 }, gap: 2.0, style: st }, cols) { mut v =>
         for i in shown {
             let id = v.scope_id().child("s$i")
             if v.is_hovered(id) { over = .Some(i) }
-            let fill = v.style(ui.Style { bg: .Some(segments[i].color), hover_opacity: .Some(0.8) })
-            v.col("s$i", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, style: fill }) { mut v =>
+            let fill = v.style(ui.Style { bg: .Some(segments[i].color), hover_opacity: .Some(0.82) })
+            v.col("s$i", ui.Box { w: .Fill, h: .Fixed { pt: 12.0 }, style: fill }) { mut v =>
                 v.on_click(segments[i].open.clone() ?? Msg.Ignore)
                 v.describe_label("${segments[i].label}: ${size_text(segments[i].bytes)}")
             }
         }
-        v.spacer("free", .Fill, .Fixed { pt: 30.0 })
+        v.spacer("free", .Fill, .Fixed { pt: 12.0 })
     }
     v.describe_image(spoken)
     over
@@ -318,9 +542,9 @@ pub fn storage_bar(mut v: ui.View<Msg>, key: str, segments: Vec<StorageSegment>,
 
 /// Cuadrado de color con un símbolo blanco.
 pub fn tile(mut v: ui.View<Msg>, key: str, symbol: str, color: ui.Color, size: f32) {
-    let st = v.style(ui.Style { bg: .Some(color), radius: size * 0.3 })
+    let st = v.style(ui.Style { bg: .Some(color), radius: size * 0.26 })
     v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style: st }) { mut v =>
-        v.system_symbol("s", symbol, size, size * 0.48, 2, .Color { color: hex(0xffffffu32) })
+        v.system_symbol("s", symbol, size, size * 0.46, 2, .Color { color: hex(0xffffffu32) })
     }
     v.decorative()
 }
@@ -337,56 +561,77 @@ pub fn finder_icon(mut v: ui.View<Msg>, key: str, path: str, is_dir: bool, size:
     v.decorative()
 }
 
-/// Tarjeta: la caja en la que va casi todo.
+/// Tarjeta blanca con borde fino de 1 pt y esquinas limpias de 12 pt.
 pub fn panel(mut v: ui.View<Msg>, key: str, theme: ui.tokens.Theme, body: |mut ui.View<Msg>| -> ()) {
     let t = tones(theme)
     let st = v.style(ui.Style {
         bg: .Some(t.card)
         border_w: 1.0
         border: .Some(t.hairline)
-        radius: 16.0
-        pad: ui.Insets.all(12.0)
-        shadow_blur: 10.0
-        shadow_dy: 2.0
-        shadow_alpha: 0.07
+        radius: 12.0
+        pad: ui.Insets.all(18.0)
+        shadow_blur: 6.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.035
     })
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: st }) { mut v => body(mut v) }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: st }) { mut v => body(mut v) }
+}
+
+/// Tarjeta sin relleno interior (para tablas y listas con cabecera y separadores de borde a borde).
+pub fn flush_card(mut v: ui.View<Msg>, key: str, theme: ui.tokens.Theme, body: |mut ui.View<Msg>| -> ()) {
+    let t = tones(theme)
+    let st = v.style(ui.Style {
+        bg: .Some(t.card)
+        border_w: 1.0
+        border: .Some(t.hairline)
+        radius: 12.0
+        clip_children: true
+        shadow_blur: 6.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.035
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: st }) { mut v => body(mut v) }
 }
 
 pub fn panel_titled(mut v: ui.View<Msg>, key: str, title: str, theme: ui.tokens.Theme, body: |mut ui.View<Msg>| -> ()) {
     panel(mut v, key, theme) { mut v =>
-        let st = v.style(ui.Style {
-            color: .Some(palette(theme).text)
-            font: ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
-            pad: ui.Insets { left: 5.0, top: 2.0, right: 0.0, bottom: 0.0, specified: true }
-        })
-        v.text("title", title, st)
+        v.text("title", title, text_style(mut v, 14.5, FONT_SEMIBOLD, palette(theme).text))
         v.describe_heading()
         body(mut v)
+    }
+}
+
+/// Pastilla de estado (papelera, liberado, aviso, badge lateral…).
+pub fn pill_tag(mut v: ui.View<Msg>, key: str, label: str, bg: ui.Color, ink: ui.Color, mono: bool = false) {
+    let st = v.style(ui.Style { bg: .Some(bg), corners: .Capsule, pad: ui.Insets.xy(10.0, 4.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        let ts = if mono { mono_style(mut v, 11.0, FONT_MONO_SEMIBOLD, ink) } else { text_style(mut v, 11.5, FONT_SEMIBOLD, ink) }
+        v.text("t", label, ts)
     }
 }
 
 @derive(Copy, Eq)
 pub enum Tone { Info, Warn }
 
-priv fn tone_ink(tone: Tone, theme: ui.tokens.Theme) -> ui.Color {
+priv fn tone_colors(tone: Tone, theme: ui.tokens.Theme) -> (ui.Color, ui.Color, ui.Color) {
+    let t = tones(theme)
     match tone {
-        .Info => palette(theme).accent
-        .Warn => hex(if theme is .Dark { 0xf0b54au32 } else { 0x8a5600u32 })
+        .Info => (t.ice_bg, t.ice_border, palette(theme).accent)
+        .Warn => (t.ochre_bg, t.ochre_border, t.ochre_ink)
     }
 }
 
 /// Aviso con símbolo, título y una explicación corta.
 pub fn callout(mut v: ui.View<Msg>, key: str, tone: Tone, title: str, detail: str, theme: ui.tokens.Theme) {
     let pal = palette(theme)
-    let ink = tone_ink(tone, theme)
-    let st = v.style(ui.Style { bg: .Some(tint(theme, ink, 0.12)), radius: 14.0, pad: ui.Insets.xy(14.0, 11.0) })
+    let (bg, border, ink) = tone_colors(tone, theme)
+    let st = v.style(ui.Style { bg: .Some(bg), border_w: 1.0, border: .Some(border), radius: 10.0, pad: ui.Insets.xy(14.0, 11.0) })
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start, style: st }) { mut v =>
         v.system_symbol("s", match tone { .Info => "info.circle.fill", .Warn => "exclamationmark.triangle.fill" }, 18.0, 14.0, 2, .Color { color: ink })
         v.decorative()
         v.col("c", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            if title != "" { paragraph(mut v, "t", title, 13.0, ui.FACE_SEMIBOLD, pal.text) }
-            if detail != "" { paragraph(mut v, "d", detail, 12.5, ui.FACE_REGULAR, if title == "" { pal.text } else { pal.muted }) }
+            if title != "" { paragraph(mut v, "t", title, 13.0, FONT_SEMIBOLD, pal.text) }
+            if detail != "" { paragraph(mut v, "d", detail, 12.5, FONT_BODY, if title == "" { pal.text } else { pal.muted }) }
         }
     }
 }
@@ -394,21 +639,19 @@ pub fn callout(mut v: ui.View<Msg>, key: str, tone: Tone, title: str, detail: st
 /// Aviso pasajero que la persona puede cerrar.
 pub fn notice_bar(mut v: ui.View<Msg>, text: str, theme: ui.tokens.Theme) {
     let pal = palette(theme)
-    let st = v.style(ui.Style { bg: .Some(tint(theme, pal.accent, 0.14)), radius: 14.0, pad: ui.Insets { left: 14.0, top: 8.0, right: 8.0, bottom: 8.0, specified: true } })
+    let t = tones(theme)
+    let st = v.style(ui.Style { bg: .Some(t.ice_bg), border_w: 1.0, border: .Some(t.ice_border), radius: 10.0, pad: ui.Insets { left: 14.0, top: 8.0, right: 8.0, bottom: 8.0, specified: true } })
     v.row("notice", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
         v.describe_live_polite()
-        paragraph(mut v, "t", text, 12.5, ui.FACE_MEDIUM, pal.text)
+        paragraph(mut v, "t", text, 12.5, FONT_MEDIUM, pal.text)
         icon_button(mut v, "x", "xmark", "Cerrar aviso", 24.0, false, theme, .DismissNotice)
     }
 }
 
 /// Etiqueta pequeña de estado.
 pub fn badge(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, theme: ui.tokens.Theme) {
-    let ink = tone_ink(tone, theme)
-    let st = v.style(ui.Style { bg: .Some(tint(theme, ink, 0.14)), corners: .Capsule, pad: ui.Insets.xy(9.0, 3.0) })
-    v.row(key, ui.Box { w: .Hug, h: .Hug, style: st }) { mut v =>
-        v.text("t", label, text_style(mut v, 11.5, ui.FACE_MEDIUM, ink))
-    }
+    let (bg, _, ink) = tone_colors(tone, theme)
+    pill_tag(mut v, key, label, bg, ink, false)
 }
 
 /// Pantalla sin contenido: símbolo, frase y, si procede, qué hacer.
@@ -416,26 +659,26 @@ pub fn empty_state(mut v: ui.View<Msg>, symbol: str, title: str, detail: str, th
     let pal = palette(theme)
     let st = v.style(ui.Style { pad: ui.Insets.xy(24.0, 64.0) })
     v.col("empty", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
-        v.system_symbol("s", symbol, 54.0, 40.0, 1, .Color { color: pal.accent })
+        v.system_symbol("s", symbol, 48.0, 36.0, 1, .Color { color: pal.accent })
         v.decorative()
-        v.text("t", title, text_style(mut v, 17.0, ui.FACE_SEMIBOLD, pal.text))
-        let center = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center) })
-        v.text_box("d", detail, .Fixed(380.0), .Hug, center)
+        v.text("t", title, headline_style(mut v, 20.0, pal.text))
+        let center = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font.aligned(13.0, FONT_BODY, .Center) })
+        v.text_box("d", detail, .Fixed(400.0), .Hug, center)
         if move action is .Some((label, msg)) {
             button(mut v, "go", label, ui.kit.ButtonStyle { kind: .Primary, size: .Md }, theme, move msg)
         }
     }
 }
 
-/// Título de la sección con sus acciones a la derecha.
+/// Título de la sección con sus acciones a la derecha (usado en subpantallas auxiliares).
 pub fn page_header(mut v: ui.View<Msg>, title: str, sub: str, back: bool, theme: ui.tokens.Theme, actions: |mut ui.View<Msg>| -> ()) {
     let pal = palette(theme)
-    v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, min_h: 44.0 }) { mut v =>
+    v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, min_h: 40.0 }) { mut v =>
         if back { icon_button(mut v, "back", "chevron.left", "Atrás", 30.0, true, theme, .ExplorerBack) }
         v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            v.text("title", ui.tokens.fit(title, 40, .Middle), text_style(mut v, 22.0, ui.FACE_BOLD, pal.text))
+            v.text("title", ui.tokens.fit(title, 44, .Middle), headline_style(mut v, 22.0, pal.text))
             v.describe_heading()
-            if sub != "" { v.text("sub", ui.tokens.fit(sub, 64, .Middle), text_style(mut v, 12.5, ui.FACE_REGULAR, pal.muted)) }
+            if sub != "" { v.text("sub", ui.tokens.fit(sub, 72, .Middle), text_style(mut v, 12.5, FONT_BODY, pal.muted)) }
         }
         actions(mut v)
     }
@@ -445,16 +688,16 @@ pub fn page_header(mut v: ui.View<Msg>, title: str, sub: str, back: bool, theme:
 pub fn segments(mut v: ui.View<Msg>, key: str, labels: Vec<str>, active: u64, w: f32, theme: ui.tokens.Theme, choose: |u64| -> Msg) {
     let pal = palette(theme)
     let t = tones(theme)
-    let st = v.style(ui.Style { bg: .Some(t.track), corners: .Capsule, pad: ui.Insets.all(2.0) })
+    let st = v.style(ui.Style { bg: .Some(t.pill_bg), border_w: 1.0, border: .Some(t.hairline), corners: .Capsule, pad: ui.Insets.all(2.0) })
     v.row(key, ui.Box { w: .Fixed(w), h: .Hug, style: st }) { mut v =>
         for i in 0..labels.len() {
             let on = i == active
             let part = "o$i"
             let one = v.style(ui.Style {
-                font: ui.Font.aligned(12.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
-                bg: .Some(if on { if theme is .Dark { hex(0x5a5c64u32) } else { t.card } } else { ui.Color.clear() })
-                hover_bg: .Some(if on { if theme is .Dark { hex(0x5a5c64u32) } else { t.card } } else { t.hover })
-                color: .Some(if on { pal.text } else { pal.muted })
+                font: ui.Font.aligned(12.0, if on { FONT_SEMIBOLD } else { FONT_MEDIUM }, .Center)
+                bg: .Some(if on { pal.accent } else { ui.Color.clear() })
+                hover_bg: .Some(if on { pal.accent } else { t.hover })
+                color: .Some(if on { t.on_accent } else { pal.muted })
                 corners: .Capsule
                 pad: ui.Insets.xy(8.0, 4.0)
                 focus_for: v.scope_id().child(part)
@@ -468,13 +711,69 @@ pub fn segments(mut v: ui.View<Msg>, key: str, labels: Vec<str>, active: u64, w:
 /// Grupo plegable con su título.
 pub fn accordion(mut v: ui.View<Msg>, key: str, title: str, open: bool, theme: ui.tokens.Theme, move toggle: Msg, body: |mut ui.View<Msg>| -> ()) {
     let pal = palette(theme)
-    panel(mut v, key, theme) { mut v =>
-        v.row("head", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
+    let t = tones(theme)
+    flush_card(mut v, key, theme) { mut v =>
+        let head_st = v.style(ui.Style { bg: .Some(t.card_header), hover_bg: .Some(t.pill_bg), pad: ui.Insets.xy(14.0, 10.0) })
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: head_st }) { mut v =>
             v.on_click(toggle.clone())
             v.describe_label("$title, ${if open { "desplegado" } else { "plegado" }}")
-            v.system_symbol("chev", if open { "chevron.down" } else { "chevron.right" }, 14.0, 10.0, 3, .Color { color: pal.muted })
-            v.text("t", title, text_style(mut v, 13.0, ui.FACE_SEMIBOLD, pal.text))
+            v.system_symbol("chev", if open { "chevron.down" } else { "chevron.right" }, 13.0, 9.5, 3, .Color { color: pal.muted })
+            v.text("t", title, text_style(mut v, 12.5, FONT_SEMIBOLD, pal.text))
         }
-        if open { body(mut v) }
+        if open {
+            hdivider(mut v, "sep", theme)
+            v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// Diálogo modal centrado acorde a la estética cálida, manteniendo foco, Escape y scrim.
+pub fn modal_dialog(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    title: str,
+    theme: ui.tokens.Theme,
+    move on_close: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    if !open { return }
+    let pal = palette(theme)
+    let t = tones(theme)
+    let alpha: f32 = if theme is .Dark { 0.62 } else { 0.34 }
+    let stack_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(20u8, 17u8, 14u8, 1.0).with_alpha(alpha)) })
+    v.stack(key, ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
+        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(on_close.clone())
+        v.decorative()
+        v.col("center", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("middle", ui.Box { h: .Hug, justify: .Center }) { mut v =>
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(t.card)
+                    border_w: 1.0
+                    border: .Some(t.hairline)
+                    radius: 14.0
+                    pad: ui.Insets.all(22.0)
+                    shadow_blur: 24.0
+                    shadow_dy: 8.0
+                    shadow_alpha: 0.18
+                })
+                v.col("panel", ui.Box { style: panel_st, w: .Fill, max_w: 440.0, h: .Hug, gap: 12.0 }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, on_close.clone())
+                    if title != "" {
+                        v.text("title", title, headline_style(mut v, 19.0, pal.text))
+                    }
+                    body(mut v)
+                }
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
     }
 }

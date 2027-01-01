@@ -1,14 +1,6 @@
-/// Vista 3: Limpieza de cachés: lo que se puede quitar sin riesgo y lo que conviene mirar antes.
-/// Lo marcado se mueve desde la bandeja inferior, como en el resto de secciones.
+/// Vista 3: Limpieza segura. Flujo de 3 pasos (Seleccionado → En la Papelera → Liberado),
+/// lista de cachés limpiables con casillas circulares y banner de Papelera.
 namespace macsweep
-
-pub fn draw_caches_header(s: AppState, mut v: ui.View<Msg>) {
-    page_header(mut v, "Limpieza", "Archivos temporales que las apps vuelven a crear.", false, s.theme) { mut v =>
-        if s.scan_done && s.breakdown.safe_caches_bytes > 0 {
-            button(mut v, "ca_sel_safe", "Marcar los seguros", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.is_moving_trash() }, s.theme, .SelectAllSafeCaches)
-        }
-    }
-}
 
 pub fn draw_caches(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
     if s.scanning {
@@ -20,29 +12,161 @@ pub fn draw_caches(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
         empty_state(mut v, "sparkles", "Falta un análisis", why, s.theme, .Some(("Analizar ahora", .StartFullScan)))
         return
     }
-    if s.breakdown.cache_candidates.is_empty() {
-        empty_state(mut v, "checkmark.circle", "Todo limpio", "No quedan archivos temporales grandes.", s.theme, .None)
-        return
+
+    let t = tones(s.theme)
+    let (sel_count, sel_bytes) = s.selection_summary()
+    let trash_bytes = s.breakdown.totals[DiskCategory.Trash.ix()]
+    let safe_total = s.breakdown.safe_caches_bytes
+
+    v.col("clean_wrap", ui.Box { w: .Fill, max_w: 880.0, h: .Hug, gap: 18.0 }) { mut v =>
+        // Cabecera editorial Alata
+        v.col("clean_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            headline(mut v, "clean_h", "Limpieza sin miedo: todo pasa por tu Papelera", 26.0, pal.text)
+            v.describe_heading()
+            paragraph(mut v, "clean_sub", "Solo te mostramos archivos temporales seguros (subconjunto de Datos de aplicaciones). Si cambias de opinión, podrás restaurarlos desde la Papelera o desde Historial.", 13.0, FONT_BODY, pal.muted)
+        }
+
+        // Tarjetas de los 3 pasos: 1. SELECCIONADO | 2. EN LA PAPELERA | 3. LIBERADO
+        let freed_str = if s.freed_today_bytes == 0 { "0 GB" } else { size_text(s.freed_today_bytes) }
+        let cols: [ui.GridTrack; 3] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+        v.grid("steps_grid", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, cols) { mut v =>
+            step_card(mut v, "st_1", StepCard { label: "1. SELECCIONADO", sub: "Listo para mover a la Papelera", value: size_text(sel_bytes), bg: t.card, border: pal.accent, border_w: 1.4, lbl_ink: pal.accent, val_ink: pal.accent, sub_ink: pal.muted })
+            step_card(mut v, "st_2", StepCard { label: "2. EN LA PAPELERA", sub: "Aún ocupa espacio en tu disco", value: size_text(trash_bytes), bg: t.ochre_bg, border: t.ochre_border, border_w: 1.0, lbl_ink: t.ochre_ink, val_ink: pal.text, sub_ink: pal.muted })
+            step_card(mut v, "st_3", StepCard { label: "3. LIBERADO", sub: "Espacio recuperado hoy", value: freed_str, bg: t.sage_bg, border: t.sage_border, border_w: 1.0, lbl_ink: t.sage_ink, val_ink: t.sage_ink, sub_ink: pal.muted })
+        }
+
+        if s.breakdown.cache_candidates.is_empty() {
+            empty_state(mut v, "checkmark.circle", "Todo limpio", "No quedan archivos temporales grandes.", s.theme, .None)
+        } else {
+            draw_cache_card(s, .Safe, "Cachés limpiables detectadas (${size_text(safe_total)})", sel_count, sel_bytes, true, pal, mut v)
+            draw_cache_card(s, .Review, "Échales un vistazo antes (${size_text(s.breakdown.review_caches_bytes)})", sel_count, sel_bytes, false, pal, mut v)
+        }
+
+        // Banner cálido de la Papelera
+        if trash_bytes > 0 {
+            let banner_st = v.style(ui.Style {
+                bg: .Some(t.ochre_bg)
+                border_w: 1.0
+                border: .Some(t.ochre_border)
+                radius: 12.0
+                pad: ui.Insets.xy(18.0, 15.0)
+            })
+            v.row("trash_banner", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center, style: banner_st }) { mut v =>
+                v.system_symbol("tb_ico", "trash", 20.0, 16.0, 2, .Color { color: t.ochre_ink })
+                v.decorative()
+                v.col("tb_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("h", "Tu Papelera tiene ${size_text(trash_bytes)} ocupando espacio", text_style(mut v, 13.5, FONT_SEMIBOLD, pal.text))
+                    v.text("d", "Los elementos en la Papelera siguen ocupando disco hasta que decidas vaciarla.", text_style(mut v, 12.0, FONT_BODY, pal.muted))
+                }
+                styled_button(
+                    mut v,
+                    "open_trash_btn",
+                    "Abrir Papelera (${size_text(trash_bytes)})",
+                    ui.kit.ButtonStyle { kind: .Primary, size: .Md },
+                    t.ochre,
+                    hex(0xffffffu32),
+                    .None,
+                    s.theme,
+                    .OpenTrash,
+                )
+            }
+        }
     }
-    draw_cache_group(s, .Safe, "Seguro de limpiar", s.breakdown.safe_caches_bytes, pal, mut v)
-    draw_cache_group(s, .Review, "Échales un vistazo antes", s.breakdown.review_caches_bytes, pal, mut v)
 }
 
-priv fn draw_cache_group(s: AppState, tier: CacheTier, title: str, total: u64, pal: ui.Theme, mut v: ui.View<Msg>) {
+priv struct StepCard {
+    label: str
+    sub: str
+    value: str
+    bg: ui.Color
+    border: ui.Color
+    border_w: f32
+    lbl_ink: ui.Color
+    val_ink: ui.Color
+    sub_ink: ui.Color
+}
+
+priv fn step_card(mut v: ui.View<Msg>, key: str, c: StepCard) {
+    let st = v.style(ui.Style {
+        bg: .Some(c.bg)
+        border_w: c.border_w
+        border: .Some(c.border)
+        radius: 11.0
+        pad: ui.Insets.xy(16.0, 13.0)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
+        v.col("l", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            v.text("t", c.label, text_style(mut v, 10.5, FONT_SEMIBOLD, c.lbl_ink))
+            v.text("s", c.sub, text_style(mut v, 11.5, FONT_BODY, c.sub_ink))
+        }
+        v.text("v", c.value, mono_style(mut v, 16.5, FONT_MONO_BOLD, c.val_ink))
+    }
+}
+
+priv fn draw_cache_card(
+    s: AppState,
+    tier: CacheTier,
+    title: str,
+    sel_count: u64,
+    sel_bytes: u64,
+    primary_header: bool,
+    pal: ui.Theme,
+    mut v: ui.View<Msg>,
+) {
     let items: Vec<u64> = []
-    let largest: u64 = 0
     for i in 0..s.breakdown.cache_candidates.len() {
-        let c = s.breakdown.cache_candidates[i]
-        largest = std.num.max(largest, c.bytes)
-        if c.tier == tier { items.push(i) }
+        if s.breakdown.cache_candidates[i].tier == tier { items.push(i) }
     }
     if items.is_empty() { return }
+    let t = tones(s.theme)
     let gkey = match tier { .Safe => "grp_safe", .Review => "grp_rev" }
-    panel_titled(mut v, gkey, "$title · ${size_text(total)}", s.theme) { mut v =>
-        v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-            for idx in items {
-                let c = s.breakdown.cache_candidates[idx]
-                draw_item_row(s, "ca_$idx", c.node, c.title, c.explanation, share(c.bytes, largest), category_color(.AppData, s.theme), pal, mut v, false)
+
+    flush_card(mut v, gkey, s.theme) { mut v =>
+        let hdr_st = v.style(ui.Style { bg: .Some(t.card_header), pad: ui.Insets.xy(18.0, 12.0) })
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: hdr_st }) { mut v =>
+            v.text("t", title, text_style(mut v, 14.0, FONT_SEMIBOLD, pal.text))
+            v.describe_heading()
+            v.rect("sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
+            if primary_header {
+                if sel_count > 0 {
+                    symbol_button(
+                        mut v,
+                        "ca_move",
+                        SymbolButtonSpec {
+                            label: "Enviar seleccionados a la Papelera (${size_text(sel_bytes)})"
+                            symbol: "trash"
+                            height: 34.0
+                            bg: pal.accent
+                            ink: t.on_accent
+                            disabled: s.is_moving_trash()
+                        },
+                        s.theme,
+                        .MoveSelection,
+                    )
+                } else {
+                    button(mut v, "ca_sel_safe", "Marcar todos los seguros", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: s.is_moving_trash() }, s.theme, .SelectAllSafeCaches)
+                }
+            }
+        }
+
+        for idx in items {
+            hdivider(mut v, "ca_d_$idx", s.theme)
+            let c = s.breakdown.cache_candidates[idx]
+            let covered = s.is_covered(c.node)
+            let row_st = v.style(ui.Style {
+                bg: if covered { .Some(t.row_selected) } else { .None }
+                hover_bg: .Some(t.hover)
+                pad: ui.Insets.xy(18.0, 14.0)
+            })
+            v.row("ca_$idx", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
+                v.on_click(.ToggleItem(c.node))
+                v.describe_label("${c.title}, ${size_text(c.bytes)}")
+                draw_pick(s, c.node, c.title, mut v)
+                v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("n", c.title, text_style(mut v, 13.5, FONT_SEMIBOLD, pal.text))
+                    v.text("d", if s.show_tech_details { c.path } else { c.explanation }, text_style(mut v, 12.0, FONT_BODY, pal.muted))
+                }
+                right_mono(mut v, "sz", size_text(c.bytes), 80.0, 13.0, FONT_MONO_SEMIBOLD, pal.text)
             }
         }
     }

@@ -1,0 +1,62 @@
+/// Registro de tipografías del diseño: Alata (headline), Instrument Sans (title/body/label)
+/// y Source Code Pro (mono para cifras y tamaños).
+namespace macsweep
+
+pub const FONT_HEADLINE: u8 = ui.FACE_USER
+pub const FONT_BODY: u8 = ui.FACE_USER + 1u8
+pub const FONT_MEDIUM: u8 = ui.FACE_USER + 2u8
+pub const FONT_SEMIBOLD: u8 = ui.FACE_USER + 3u8
+pub const FONT_BOLD: u8 = ui.FACE_USER + 4u8
+pub const FONT_MONO: u8 = ui.FACE_USER + 5u8
+pub const FONT_MONO_MEDIUM: u8 = ui.FACE_USER + 6u8
+pub const FONT_MONO_SEMIBOLD: u8 = ui.FACE_USER + 7u8
+pub const FONT_MONO_BOLD: u8 = ui.FACE_USER + 8u8
+
+priv struct FontEntry {
+    face: u8
+    file: str
+    family: str
+    weight: u8
+}
+
+priv fn font_entries() -> Vec<FontEntry> {
+    [
+        FontEntry { face: FONT_HEADLINE, file: "Alata-Regular.ttf", family: "Alata", weight: 0u8 }
+        FontEntry { face: FONT_BODY, file: "InstrumentSans-Regular.ttf", family: "Instrument Sans", weight: 0u8 }
+        FontEntry { face: FONT_MEDIUM, file: "InstrumentSans-Medium.ttf", family: "Instrument Sans", weight: 1u8 }
+        FontEntry { face: FONT_SEMIBOLD, file: "InstrumentSans-SemiBold.ttf", family: "Instrument Sans", weight: 2u8 }
+        FontEntry { face: FONT_BOLD, file: "InstrumentSans-Bold.ttf", family: "Instrument Sans", weight: 3u8 }
+        FontEntry { face: FONT_MONO, file: "SourceCodePro-Regular.ttf", family: "Source Code Pro", weight: 0u8 }
+        FontEntry { face: FONT_MONO_MEDIUM, file: "SourceCodePro-Medium.ttf", family: "Source Code Pro", weight: 1u8 }
+        FontEntry { face: FONT_MONO_SEMIBOLD, file: "SourceCodePro-SemiBold.ttf", family: "Source Code Pro", weight: 2u8 }
+        FontEntry { face: FONT_MONO_BOLD, file: "SourceCodePro-Bold.ttf", family: "Source Code Pro", weight: 3u8 }
+    ]
+}
+
+priv fn fonts_dir(app_path: str) -> str needs { std.sys.Fs } {
+    if app_path != "" {
+        let bundled = "$app_path/Contents/Resources/fonts"
+        let ok = try { std.sys.Fs.exists("$bundled/Alata-Regular.ttf")? } catch { std.sys.IoError { .. } => false }
+        if ok { return bundled }
+    }
+    let dev = "packaging/fonts"
+    let ok = try { std.sys.Fs.exists("$dev/Alata-Regular.ttf")? } catch { std.sys.IoError { .. } => false }
+    if ok { return dev }
+    ""
+}
+
+pub fn register_fonts_runner<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, app_path: str) needs { std.sys.Fs, ui.WindowHost } {
+    let dir = fonts_dir(app_path)
+    for e in font_entries() {
+        let spec = if dir != "" { "$dir/${e.file}" } else { e.family.clone() }
+        r.font(e.face, spec, e.weight)
+    }
+}
+
+pub fn register_fonts_window(mut sh: ui.Window, app_path: str) needs { std.sys.Fs, ui.WindowHost } {
+    let dir = fonts_dir(app_path)
+    for e in font_entries() {
+        let spec = if dir != "" { "$dir/${e.file}" } else { e.family.clone() }
+        let _ = sh.font(e.face, spec, e.weight)
+    }
+}

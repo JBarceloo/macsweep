@@ -159,8 +159,77 @@ test "flujo completo de 3 estados (Seleccionado -> En Papelera -> Liberado) y bl
     assert st.trash_ui is .InTrash(_)
     assert st.disk.bytes(trash) == 100_000_000
 
-    // 4. Usuario vacía la Papelera -> Liberado
-    st.apply_done(.TrashEmptiedCheck { remaining: 0, unknown: 0, freed_bytes: 90_000_000, volume: st.account.stats })
+    // 4. Comprobación automática periódica mientras sigue en la Papelera -> no molesta y respeta cadencia
+    let _ = std.mem.replace(mut st.pending_jobs, [])
+    st.poll_trash(1000)
+    assert st.pending_jobs.len() == 1 && st.pending_jobs[0] is .CheckTrashEmptied { .. }
+    let watch_gen = st.trash_watch_gen
+    // Mientras está en vuelo, no lanza otra
+    let _ = std.mem.replace(mut st.pending_jobs, [])
+    st.poll_trash(5000)
+    assert st.pending_jobs.is_empty()
+    // Sigue en la Papelera -> silencioso, sin aviso
+    st.apply_done(.TrashEmptiedCheck { gen: watch_gen, remaining: 1, unknown: 0, freed_bytes: 0, volume: .None })
+    assert st.trash_ui is .InTrash(_)
+    assert st.notice == ""
+    // Antes del intervalo mínimo no vuelve a consultar
+    st.poll_trash(1500)
+    assert st.pending_jobs.is_empty()
+    // Pasado el intervalo sí vuelve a consultar
+    st.poll_trash(2000)
+    assert st.pending_jobs.len() == 1
+
+    // 5. Respuesta vieja (otra generación) se ignora; la actual detecta el vaciado -> Liberado
+    st.apply_done(.TrashEmptiedCheck { gen: watch_gen - 1, remaining: 0, unknown: 0, freed_bytes: 90_000_000, volume: .Some(st.account.stats) })
+    assert st.trash_ui is .InTrash(_)
+    st.apply_done(.TrashEmptiedCheck { gen: watch_gen, remaining: 0, unknown: 0, freed_bytes: 90_000_000, volume: .Some(st.account.stats) })
     assert st.trash_ui is .Freed { bytes: 90_000_000 }
     assert st.disk.bytes(trash) == 10_000_000
+}
+
+test "detección automática distingue devolución desde Finder y actualiza Historial al vaciar" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-auto-trash")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let src = "$t/origen.txt"
+        let dst = "$t/papelera.txt"
+        std.sys.write_text(src, "hola")?
+        let .Some((dev, ino, _)) = inspect_for_plan(src) else { assert false; return }
+
+        // Si el archivo desapareció de la Papelera pero está de vuelta en su carpeta con el mismo dev/ino: es devuelto, no liberado.
+        let back = tally_trash([MovedRecord { source_path: src.clone(), trash_path: dst.clone(), bytes: 400, dev, ino }])
+        assert back.restored == 1
+        assert back.freed_bytes == 0
+        assert back.remaining == 0
+
+        // Si en la Papelera aparece otro archivo distinto con el mismo nombre y el original ya no está: cuenta como liberado.
+        std.sys.write_text(dst, "otro")?
+        std.sys.Fs.remove(src)?
+        let replaced = tally_trash([MovedRecord { source_path: src.clone(), trash_path: dst.clone(), bytes: 400, dev, ino }])
+        assert replaced.freed_bytes == 400
+        assert replaced.remaining == 0
+        assert replaced.restored == 0
+    }
+
+    // Historial detecta automáticamente cuando un elemento en la Papelera desaparece.
+    let home = "/Users/ana"
+    let st = AppState.new(home, .Dark, true, VolumeStats { container_total: 500_000_000_000, container_free: 300_000_000_000, data_used: 180_000_000_000, valid: 1 }, 0)
+    let d = Disk.new("/System/Volumes/Data", 1_700_000_000)
+    let users = add_synth_p2(mut d, 0, "Users", true, 0)
+    let ana = add_synth_p2(mut d, users, "ana", true, 0)
+    let trash = add_synth_p2(mut d, ana, ".Trash", true, 50_000_000)
+    st.disk = move d
+    st.scan_done = true
+    st.scanning = false
+    st.breakdown = compute_breakdown_with_running(st.disk, home, std.Set.new())
+    st.section = .History
+    st.history = [HistoryItem { ts: 1, when: "hoy", source_path: "/Users/ana/Downloads/viejo.dmg", trash_path: "/Users/ana/.Trash/viejo.dmg", bytes: 50_000_000, state: .InTrash }]
+    let _ = std.mem.replace(mut st.pending_jobs, [])
+
+    st.poll_trash(1000)
+    assert st.pending_jobs.len() == 1 && st.pending_jobs[0] is .CheckHistoryTrash { .. }
+    st.apply_done(.HistoryTrashChecked { gone: ["/Users/ana/.Trash/viejo.dmg"], volume: .Some(st.account.stats) })
+    assert st.history[0].state == .Gone
+    assert st.disk.bytes(trash) == 0
 }

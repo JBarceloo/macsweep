@@ -447,14 +447,29 @@ priv fn desktop_worker(
                 let result = restore_from_trash(moved, home, now_sec)
                 let _ = results.try_send(.TrashRestored { gen, result, volume: read_volume_stats() })
             }
-            .CheckTrashEmptied { moved } => {
+            .CheckTrashEmptied { gen, moved } => {
                 let tally = tally_trash(moved)
+                let volume: Option<VolumeStats> = if tally.remaining == 0 && (tally.freed_bytes > 0 || tally.restored > 0) {
+                    .Some(read_volume_stats())
+                } else {
+                    .None
+                }
                 let _ = results.try_send(.TrashEmptiedCheck {
+                    gen
                     remaining: tally.remaining
                     unknown: tally.unknown
+                    restored: tally.restored
                     freed_bytes: tally.freed_bytes
-                    volume: read_volume_stats()
+                    volume
                 })
+            }
+            .CheckHistoryTrash { paths } => {
+                let gone: Vec<str> = []
+                for p in paths {
+                    if probe_path(p) == .Missing { gone.push(p.clone()) }
+                }
+                let volume: Option<VolumeStats> = if gone.is_empty() { .None } else { .Some(read_volume_stats()) }
+                let _ = results.try_send(.HistoryTrashChecked { gone, volume })
             }
             .LoadInstalledApps => {
                 let apps = discover_installed_apps(home, .None)
@@ -536,6 +551,7 @@ priv fn run_gui() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sy
         {
             let runner = ui.app.Runner.open<WinId, Msg>()
             defer runner.close()
+            register_fonts_runner(mut runner, build.path)
 
             let keep_running = true
             while keep_running {
@@ -574,6 +590,7 @@ priv fn run_gui() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sy
                                 st.apply_done(move done)
                                 if std.perf.now_ns() - start > 5_000_000 { break }
                             }
+                            st.poll_trash(start / 1_000_000)
                         } else {
                             st.handle_msg(move msg)
                         }

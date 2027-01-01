@@ -371,10 +371,11 @@ pub fn scenes(theme: ui.tokens.Theme) -> Vec<(str, AppState)> {
     out
 }
 
-priv fn render_one(st: AppState, w: f32, h: f32, path: str) -> bool needs { ui.WindowHost, MacOs } {
+priv fn render_one(st: AppState, w: f32, h: f32, path: str) -> bool needs { std.sys.Fs, ui.WindowHost, MacOs } {
     let sh = ui.Window.open(w, h, "MacSweep", st.theme, ui.SurfaceMode.Headless)
     if !sh.is_open() { return false }
     defer sh.close()
+    register_fonts_window(mut sh, "")
     let scene = ui.Scene.open<Msg>(4096, w, h)
     let pixels: std.bytes.Bytes = std.bytes.Bytes.new()
     let size = 0u64

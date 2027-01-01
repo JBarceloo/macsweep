@@ -4,9 +4,17 @@ namespace macsweep
 pub fn draw_version_footer(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
     v.row("version_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
         v.col("version_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-            v.text("version_lbl", version_label(s.build.version), text_style(mut v, 11.5, ui.FACE_REGULAR, pal.muted))
+            v.text("version_lbl", version_label(s.build.version), text_style(mut v, 11.0, FONT_BODY, pal.subtle))
         }
-        button(mut v, "version_update", "Actualizar", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, s.theme, .OpenUpdates)
+        let st = v.style(ui.Style {
+            font: ui.Font.aligned(11.0, FONT_MEDIUM, .Center)
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(tones(s.theme).hover)
+            color: .Some(pal.accent)
+            radius: 6.0
+            pad: ui.Insets.xy(6.0, 2.0)
+        })
+        v.button_box("version_update", "Actualizar", .Hug, .Fixed(22.0), st, .OpenUpdates)
         v.describe_label("Actualizar MacSweep")
     }
 }
@@ -32,7 +40,7 @@ priv fn actions(mut v: ui.View<Msg>, s: AppState, main: Option<(str, Msg, bool)>
 }
 
 pub fn draw_update_dialog(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
-    ui.kit.dialog(mut v, "update_dlg", s.update_open, "Actualizar MacSweep", s.theme, .CloseUpdates) { mut v =>
+    modal_dialog(mut v, "update_dlg", s.update_open, "Actualizar MacSweep", s.theme, .CloseUpdates) { mut v =>
         v.col("up_body", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
             draw_update_body(s, pal, mut v)
         }
@@ -41,72 +49,72 @@ pub fn draw_update_dialog(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
 
 priv fn draw_update_body(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
     if s.build.config is .None {
-        line(mut v, "up_title", "Las actualizaciones no están configuradas", 14.0, ui.FACE_SEMIBOLD, pal.text)
-        line(mut v, "up_text", "Esta copia (${version_label(s.build.version)}) no sabe dónde buscar versiones nuevas, así que no se conecta a internet. Quien compila MacSweep puede activarlo siguiendo el archivo README.", 13.0, ui.FACE_REGULAR, pal.muted)
+        line(mut v, "up_title", "Las actualizaciones no están configuradas", 14.0, FONT_SEMIBOLD, pal.text)
+        line(mut v, "up_text", "Esta copia (${version_label(s.build.version)}) no sabe dónde buscar versiones nuevas, así que no se conecta a internet. Quien compila MacSweep puede activarlo siguiendo el archivo README.", 13.0, FONT_BODY, pal.muted)
         actions(mut v, s, .None, "Cerrar")
         return
     }
     match s.update {
         .Idle => {
-            line(mut v, "up_title", version_label(s.build.version), 14.0, ui.FACE_SEMIBOLD, pal.text)
-            line(mut v, "up_text", "MacSweep solo se conecta a internet para esto cuando pulsas el botón.", 13.0, ui.FACE_REGULAR, pal.muted)
+            line(mut v, "up_title", version_label(s.build.version), 14.0, FONT_SEMIBOLD, pal.text)
+            line(mut v, "up_text", "MacSweep solo se conecta a internet para esto cuando pulsas el botón.", 13.0, FONT_BODY, pal.muted)
             actions(mut v, s, .Some(("Buscar actualizaciones", .CheckForUpdates, true)), "Cerrar")
         }
         .Checking => {
-            line(mut v, "up_title", "Buscando actualizaciones…", 14.0, ui.FACE_SEMIBOLD, pal.text)
+            line(mut v, "up_title", "Buscando actualizaciones…", 14.0, FONT_SEMIBOLD, pal.text)
             actions(mut v, s, .None, "Cerrar")
         }
         .UpToDate => {
-            line(mut v, "up_title", "Tienes la última versión", 14.0, ui.FACE_SEMIBOLD, pal.text)
-            line(mut v, "up_text", version_label(s.build.version), 13.0, ui.FACE_REGULAR, pal.muted)
+            line(mut v, "up_title", "Tienes la última versión", 14.0, FONT_SEMIBOLD, pal.text)
+            line(mut v, "up_text", version_label(s.build.version), 13.0, FONT_BODY, pal.muted)
             actions(mut v, s, .Some(("Volver a buscar", .CheckForUpdates, true)), "Cerrar")
         }
         .Available(m) => {
-            line(mut v, "up_title", "Hay una versión nueva: ${m.version}", 14.0, ui.FACE_SEMIBOLD, pal.text)
-            line(mut v, "up_text", "Tienes la ${s.build.version}. Descarga de ${size_text(m.zip_size)}.", 13.0, ui.FACE_REGULAR, pal.muted)
+            line(mut v, "up_title", "Hay una versión nueva: ${m.version}", 14.0, FONT_SEMIBOLD, pal.text)
+            line(mut v, "up_text", "Tienes la ${s.build.version}. Descarga de ${size_text(m.zip_size)}.", 13.0, FONT_BODY, pal.muted)
             if m.notes != "" {
-                line(mut v, "up_notes_h", "Novedades", 12.5, ui.FACE_SEMIBOLD, pal.text)
+                line(mut v, "up_notes_h", "Novedades", 12.5, FONT_SEMIBOLD, pal.text)
                 v.scroll("up_notes", ui.Box { w: .Fill, h: .Fixed(120.0) }) { mut v =>
                     v.col("up_notes_c", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                         let rows = m.notes.split("\n")
                         for i in 0..rows.len() {
-                            line(mut v, "up_note_$i", if rows[i] == "" { " " } else { rows[i].clone() }, 12.5, ui.FACE_REGULAR, pal.text)
+                            line(mut v, "up_note_$i", if rows[i] == "" { " " } else { rows[i].clone() }, 12.5, FONT_BODY, pal.text)
                         }
                     }
                 }
             }
             let block = s.update_block()
-            if block != "" { line(mut v, "up_block", block, 12.5, ui.FACE_SEMIBOLD, pal.text) }
+            if block != "" { line(mut v, "up_block", block, 12.5, FONT_SEMIBOLD, pal.text) }
             actions(mut v, s, .Some(("Actualizar", .StartUpdate, block == "")), "Ahora no")
         }
         .Downloading { received, total, version } => {
-            line(mut v, "up_title", "Descargando la versión $version…", 14.0, ui.FACE_SEMIBOLD, pal.text)
+            line(mut v, "up_title", "Descargando la versión $version…", 14.0, FONT_SEMIBOLD, pal.text)
             let part = if total == 0 { 0.0f32 } else { (received.to_f64() / total.to_f64()).to_f32() }
             progress_bar(mut v, "up_progress", part, "Descargado ${percent_text(received, total)}", s.theme)
-            line(mut v, "up_text", if received >= total { "Comprobando la descarga…" } else { "${size_text(received)} de ${size_text(total)}" }, 13.0, ui.FACE_REGULAR, pal.muted)
+            line(mut v, "up_text", if received >= total { "Comprobando la descarga…" } else { "${size_text(received)} de ${size_text(total)}" }, 13.0, FONT_BODY, pal.muted)
             actions(mut v, s, .None, "Cancelar")
         }
         .Ready(p) => {
-            line(mut v, "up_title", "La versión ${p.version} está lista para instalar", 14.0, ui.FACE_SEMIBOLD, pal.text)
+            line(mut v, "up_title", "La versión ${p.version} está lista para instalar", 14.0, FONT_SEMIBOLD, pal.text)
             if p.resets_permission {
                 callout(mut v, "up_perm", .Warn, "Tendrás que volver a dar el permiso", "Para macOS la versión nueva es otra app. Si tenías activado el Acceso total al disco: quita MacSweep de la lista en Ajustes del Sistema y añádelo de nuevo.", s.theme)
             }
-            line(mut v, "up_text", "MacSweep se cerrará y volverá a abrirse. La versión anterior quedará en la Papelera.", 13.0, ui.FACE_REGULAR, pal.muted)
+            line(mut v, "up_text", "MacSweep se cerrará y volverá a abrirse. La versión anterior quedará en la Papelera.", 13.0, FONT_BODY, pal.muted)
             let block = s.update_block()
-            if block != "" { line(mut v, "up_block", block, 12.5, ui.FACE_SEMIBOLD, pal.text) }
+            if block != "" { line(mut v, "up_block", block, 12.5, FONT_SEMIBOLD, pal.text) }
             actions(mut v, s, .Some(("Instalar y reiniciar", .InstallUpdate, block == "")), "Cancelar")
         }
         .Installing(version) => {
-            line(mut v, "up_title", "Instalando la versión $version…", 14.0, ui.FACE_SEMIBOLD, pal.text)
-            line(mut v, "up_text", "No apagues el Mac. MacSweep se cerrará y volverá a abrirse.", 13.0, ui.FACE_REGULAR, pal.muted)
+            line(mut v, "up_title", "Instalando la versión $version…", 14.0, FONT_SEMIBOLD, pal.text)
+            line(mut v, "up_text", "No apagues el Mac. MacSweep se cerrará y volverá a abrirse.", 13.0, FONT_BODY, pal.muted)
         }
         .Installed(note) => {
-            line(mut v, "up_title", "Actualización instalada", 14.0, ui.FACE_SEMIBOLD, pal.text)
-            line(mut v, "up_text", note, 13.0, ui.FACE_REGULAR, pal.muted)
+            line(mut v, "up_title", "Actualización instalada", 14.0, FONT_SEMIBOLD, pal.text)
+            line(mut v, "up_text", note, 13.0, FONT_BODY, pal.muted)
         }
         .Failed(why) => {
-            line(mut v, "up_title", "No se pudo actualizar", 14.0, ui.FACE_SEMIBOLD, pal.text)
-            line(mut v, "up_text", why, 13.0, ui.FACE_REGULAR, pal.text)
+            line(mut v, "up_title", "No se pudo actualizar", 14.0, FONT_SEMIBOLD, pal.text)
+            line(mut v, "up_text", why, 13.0, FONT_BODY, pal.text)
             actions(mut v, s, .Some(("Volver a buscar", .CheckForUpdates, true)), "Cerrar")
         }
     }

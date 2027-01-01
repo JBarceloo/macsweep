@@ -45,6 +45,10 @@ rm -f "$BIN"
 # El icono se genera con `swift packaging/make-icon.swift` a partir de icon.svg.
 cp "$ROOT/packaging/MacSweep.icns" "$APP/Contents/Resources/MacSweep.icns"
 cp "$ROOT/THIRD-PARTY-LICENSES.txt" "$APP/Contents/Resources/"
+if [ -d "$ROOT/packaging/fonts" ]; then
+    mkdir -p "$APP/Contents/Resources/fonts"
+    cp "$ROOT/packaging/fonts/"*.ttf "$APP/Contents/Resources/fonts/"
+fi
 # El binario incluye el runtime y las bibliotecas de Blood: sus licencias viajan con la app.
 BLOOD_ROOT="${BLOOD_ROOT:-$HOME/.blood/toolchains/v$(sed -n 's/^ *toolchain: "\(.*\)"/\1/p' "$ROOT/package.blood")}"
 mkdir -p "$APP/Contents/Resources/blood"
