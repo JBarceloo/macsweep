@@ -210,6 +210,8 @@ pub enum Msg {
     DismissNotice
     // Explorador
     SetExplorerTab(u64)
+    ExplorerRoot
+    ResetExplorerFilters
     OpenFolder(u32)
     OpenCategory(DiskCategory)
     OpenLargeFiles
@@ -221,6 +223,7 @@ pub enum Msg {
     SearchExplorer(str)
     SetExplorerMinBytes(u64)
     InspectExplorerNode(u32)
+    InspectInFolder(u32)
     ToggleSectionDetails
     RestoreHistoryItem(u64)
     // Selección y limpieza
@@ -362,6 +365,8 @@ pub struct AppState {
     pub explorer_search: str = ""
     pub explorer_min_bytes: u64 = 0
     pub explorer_inspected: u32 = 0
+    pub last_click_node: u32 = 0
+    pub last_click_ns: u64 = 0
     pub freed_today_bytes: u64 = 0
     /// Lo marcado para mover, sea caché o archivo propio: se conserva al cambiar de sección.
     pub selection: std.Set<u32> = std.Set.new()
@@ -431,6 +436,8 @@ pub fn AppState.recompute_breakdown(mut s: AppState) {
 priv const APP_NOT_LISTED: str = "Esa app no se puede quitar desde aquí: es de macOS, es MacSweep o ya no está."
 priv const HEAVY_FILE_MIN: u64 = 100_000_000
 priv const HEAVY_FILES_SHOWN: u64 = 5
+/// Ventana estándar de doble clic en macOS (450 ms).
+priv const DOUBLE_CLICK_NS: u64 = 450_000_000
 
 priv fn AppState.cache_candidate(s: AppState, node: u32) -> Option<CacheCandidate> {
     for c in s.breakdown.cache_candidates {
@@ -520,13 +527,28 @@ priv fn AppState.only_folder(s: AppState, c: DiskCategory) -> Option<u32> {
 
 priv fn AppState.open_node(mut s: AppState, node: u32) {
     if node.to_u64() >= s.disk.nodes.len() || !s.disk.nodes[node.to_u64()].seen || !s.disk.is_dir(node) { return }
+    s.section = .Explorer
+    s.explorer_tab = .Folders
     s.explorer_node = node
     s.explorer_category = if s.part_of(node) is .Some(p) { .Some(p.category) } else { .None }
     s.explorer_limit = 60
+    s.explorer_inspected = 0
+    s.explorer_search = ""
+    s.last_click_node = 0
+    s.last_click_ns = 0
+}
+
+priv fn AppState.is_app_bundle_node(s: AppState, node: u32) -> bool {
+    let path = s.disk.usual_path_of(node)
+    path.ends_with(".app") && (path.starts_with("/Applications/") || path.contains("/Applications/"))
 }
 
 priv fn AppState.explorer_up(mut s: AppState) {
     s.explorer_limit = 60
+    s.explorer_inspected = 0
+    s.explorer_search = ""
+    s.last_click_node = 0
+    s.last_click_ns = 0
     let node = s.explorer_node
     if node == 0 {
         s.explorer_category = .None
@@ -1041,6 +1063,28 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
         }
         .SetExplorerTab(ix) => {
             s.explorer_tab = if ix == 1 { ExplorerTab.LargeFiles } else { ExplorerTab.Folders }
+            if ix == 0 { s.explorer_min_bytes = 0 }
+            s.explorer_inspected = 0
+            s.explorer_limit = 60
+            s.last_click_node = 0
+            s.last_click_ns = 0
+        }
+        .ExplorerRoot => {
+            s.section = .Explorer
+            s.explorer_tab = .Folders
+            s.explorer_node = 0
+            s.explorer_category = .None
+            s.explorer_inspected = 0
+            s.explorer_search = ""
+            s.explorer_min_bytes = 0
+            s.explorer_limit = 60
+            s.last_click_node = 0
+            s.last_click_ns = 0
+        }
+        .ResetExplorerFilters => {
+            s.explorer_search = ""
+            s.explorer_min_bytes = 0
+            s.explorer_inspected = 0
             s.explorer_limit = 60
         }
         .OpenFolder(node) => s.open_node(node)
@@ -1054,12 +1098,18 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
             s.explorer_tab = .Folders
             s.explorer_category = .Some(c)
             s.explorer_node = s.only_folder(c) ?? 0
+            s.explorer_inspected = 0
+            s.explorer_search = ""
             s.explorer_limit = 60
+            s.last_click_node = 0
+            s.last_click_ns = 0
         }
         .OpenLargeFiles => {
             s.section = .Explorer
             s.explorer_tab = .LargeFiles
             s.large_filter = .All
+            s.explorer_min_bytes = 0
+            s.explorer_inspected = 0
             s.explorer_limit = 60
         }
         .ExplorerBack => s.explorer_up()
@@ -1096,11 +1146,41 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
             }
         }
         .SetExplorerMinBytes(min_bytes) => {
+            s.explorer_tab = .Folders
             s.explorer_min_bytes = min_bytes
+            s.explorer_inspected = 0
             s.explorer_limit = 60
         }
         .InspectExplorerNode(node) => {
+            let now = std.perf.now_ns()
+            let is_double = node != 0 && node == s.last_click_node && now.saturating_sub(s.last_click_ns) <= DOUBLE_CLICK_NS
+            if is_double && node.to_u64() < s.disk.nodes.len() && s.disk.nodes[node.to_u64()].seen && s.disk.is_dir(node) {
+                if s.is_app_bundle_node(node) {
+                    s.last_click_node = 0
+                    s.last_click_ns = 0
+                    s.handle_msg(.UninstallNode(node))
+                } else {
+                    s.open_node(node)
+                }
+                return
+            }
             s.explorer_inspected = node
+            s.last_click_node = node
+            s.last_click_ns = now
+        }
+        .InspectInFolder(node) => {
+            if node.to_u64() >= s.disk.nodes.len() || !s.disk.nodes[node.to_u64()].seen { return }
+            if s.disk.is_dir(node) {
+                if s.is_app_bundle_node(node) {
+                    s.handle_msg(.UninstallNode(node))
+                } else {
+                    s.open_node(node)
+                }
+            } else {
+                let parent = s.disk.parent(node)
+                if parent != 0 { s.open_node(parent) }
+                s.explorer_inspected = node
+            }
         }
         .ToggleSectionDetails => {
             match s.section {

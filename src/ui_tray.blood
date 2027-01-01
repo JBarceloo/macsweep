@@ -7,8 +7,9 @@ pub fn draw_tray(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
     let busy = s.is_moving_trash()
     let in_trash = if s.trash_ui is .InTrash(report) { report.app_name == "" } else { false }
     let freed = s.trash_ui is .Freed { .. } && !s.freed_from_uninstall
-    // En Limpieza el botón principal de envío ya está en la cabecera de la tarjeta.
-    let show_selection = count > 0 && s.section != .Caches
+    // En Limpieza solo se oculta la bandeja si el botón principal está visible en la tarjeta de cachés seguras.
+    let caches_has_header_action = s.section == .Caches && s.breakdown.safe_caches_bytes > 0
+    let show_selection = count > 0 && !caches_has_header_action
     if !busy && !show_selection && !in_trash && !freed { return }
 
     let t = tones(s.theme)

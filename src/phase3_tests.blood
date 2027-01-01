@@ -461,3 +461,84 @@ test "la vista del desinstalador se dibuja a 960x640 con lista y detalle" {
     let _ = w.step_with(st, mut sh, ui.OutlineText {}) { s, mut v => draw_window(.Main, s, mut v) }
     assert w.slab.v.decl.len() > 100
 }
+
+test "desinstalador encuentra VMs en home, dotfiles, XDG, nivel 2 y prefijo de fabricante" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, MacOs } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-deep-discovery")?
+        defer { let _ = try tmp.close() }
+        let t = tmp.path()
+        let home = "$t/home"
+        let lib = "$home/Library"
+
+        // 1. Parallels Desktop (regla + prefijo de fabricante)
+        make_bundle("$home/Applications/Parallels Desktop.app", "com.parallels.desktop.console", [])?
+        make_dirs([
+            "$home/Parallels/Windows11.pvm"
+            "$home/Applications (Parallels)"
+            "$lib/Parallels"
+            "$lib/Preferences/Parallels"
+            "$lib/Preferences"
+            "$home/.ssh"
+            "$home/.config/macsweep"
+            "$lib/Fonts"
+        ])?
+        std.sys.write_text("$lib/Preferences/com.parallels.Parallels Desktop.plist", "x")?
+        std.sys.write_text("$lib/Preferences/com.parallels.desktop.plist", "x")?
+
+        // 2. App genérica desconocida (sin regla hardcodeada): todo por heurística general
+        make_bundle("$t/Applications/HyperBox Desktop.app", "io.hyperbox.desktop.app", [])?
+        make_dirs([
+            "$home/HyperBox"
+            "$home/HyperBox VMs"
+            "$home/.hyperbox"
+            "$home/.config/hyperbox"
+            "$home/.cache/hyperbox"
+            "$lib/HyperBox"
+            "$lib/Application Support/AcmeCorp/HyperBox"
+        ])?
+        std.sys.write_text("$lib/Preferences/HyperBox.plist", "x")?
+        std.sys.write_text("$lib/Preferences/io.hyperbox.ExtraTool.plist", "x")?
+
+        let apps = discover(t, RunningAppsInfo {})
+
+        let par = app_named(apps, "Parallels Desktop")
+        assert is_unchecked(par, "/home/Parallels")
+        assert is_unchecked(par, "/home/Applications (Parallels)")
+        assert is_selected(par, "/Library/Parallels")
+        assert is_selected(par, "/Library/Preferences/Parallels")
+        assert is_unchecked(par, "/Preferences/com.parallels.Parallels Desktop.plist")
+        assert is_unchecked(par, "/Preferences/com.parallels.desktop.plist")
+
+        let hb = app_named(apps, "HyperBox Desktop")
+        assert is_unchecked(hb, "/home/HyperBox")
+        assert is_unchecked(hb, "/home/HyperBox VMs")
+        assert is_unchecked(hb, "/home/.hyperbox")
+        assert is_unchecked(hb, "/.config/hyperbox")
+        assert is_unchecked(hb, "/.cache/hyperbox")
+        assert is_unchecked(hb, "/Library/HyperBox")
+        assert is_unchecked(hb, "/Application Support/AcmeCorp/HyperBox")
+        assert is_unchecked(hb, "/Preferences/HyperBox.plist")
+        assert is_unchecked(hb, "/Preferences/io.hyperbox.ExtraTool.plist")
+
+        // Carpetas protegidas jamás aparecen en ninguna app
+        assert owners_of(apps, "/.ssh") == 0
+        assert owners_of(apps, "/.config/macsweep") == 0
+        assert owners_of(apps, "/Library/Fonts") == 0
+
+        // Verificar que si el usuario marca `~/Parallels`, el plan lo autoriza en DeleteAll
+        // y lo conserva en KeepData.
+        let choices: std.Map<str, bool> = std.Map.new()
+        choices.insert("$home/Parallels", true)
+        let par_checked = app_with_choices(par, choices)
+        let plan_all = build_uninstall_plan(par_checked, .DeleteAll, home, RunningAppsInfo {})?
+        let has_vms = for it in plan_all.leftovers {
+            if it.path == "$home/Parallels" { break true }
+        } else { false }
+        assert has_vms
+        let plan_keep = build_uninstall_plan(par_checked, .KeepData, home, RunningAppsInfo {})?
+        let kept_vms = for it in plan_keep.leftovers {
+            if it.path == "$home/Parallels" { break true }
+        } else { false }
+        assert !kept_vms
+    }
+}

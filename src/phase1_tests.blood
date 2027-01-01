@@ -152,6 +152,14 @@ test "tabla de rutas hostiles bloquea bypasses por barra final, punto, com.apple
         "/Users/ana/Library/Group Containers/ABCDE12345.com.apple.shared"
         "/Library/Preferences/com.apple.loginwindow.plist"
         "/private/var/db/something"
+        "/Users/ana/.ssh"
+        "/Users/ana/.gnupg"
+        "/Users/ana/.config"
+        "/Users/ana/.config/macsweep"
+        "/Users/ana/Documents"
+        "/Users/ana/Desktop"
+        "/Users/ana/Library/Fonts"
+        "/Users/ana/Library/Keychains"
     ]
     for p in hostile_uninstall {
         assert !is_authorized_root(p, home, .AppUninstall)
@@ -163,6 +171,11 @@ test "tabla de rutas hostiles bloquea bypasses por barra final, punto, com.apple
     assert is_authorized_root("/Applications/Spotify.app", home, .AppUninstall)
     assert is_authorized_root("/Applications/Suite/MiApp.app", home, .AppUninstall)
     assert is_authorized_root("/Users/ana/Library/Preferences/com.spotify.client.plist", home, .AppUninstall)
+    assert is_authorized_root("/Users/ana/Parallels", home, .AppUninstall)
+    assert is_authorized_root("/Users/ana/.docker", home, .AppUninstall)
+    assert is_authorized_root("/Users/ana/.config/zed", home, .AppUninstall)
+    assert is_authorized_root("/Users/ana/Library/Parallels", home, .AppUninstall)
+    assert is_authorized_root("/Users/ana/Library/QuickLook/Vista.qlgenerator", home, .AppUninstall)
 }
 
 test "dedupe_nested_plan es insensible a mayusculas para APFS" {

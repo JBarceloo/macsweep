@@ -250,6 +250,44 @@ pub fn user_file_block(path: str, home_raw: str) -> str {
     ""
 }
 
+/// Carpetas estándar o sensibles de `$home` que el desinstalador jamás puede proponer ni mover.
+pub fn is_protected_home_entry(lower_name: str) -> bool {
+    if lower_name == "" { return true }
+    match lower_name {
+        "desktop" | "documents" | "downloads" | "pictures" | "movies" | "music" | "public" |
+        "library" | "applications" | "developer" | "sites" | "shared" |
+        ".trash" | ".ssh" | ".gnupg" | ".aws" | ".kube" | ".azure" | ".gcloud" |
+        ".config" | ".local" | ".cache" | ".git" | ".gitconfig" | ".gitignore" |
+        ".zshrc" | ".zprofile" | ".zshenv" | ".zsh_history" | ".zsh_sessions" |
+        ".bashrc" | ".bash_profile" | ".bash_history" | ".profile" |
+        ".netrc" | ".npmrc" | ".pypirc" | ".env" | ".ds_store" | ".cfusertextencoding" |
+        ".cups" | ".identityservice" | ".swiftpm" | ".blood" => true
+        _ => lower_name.starts_with("dropbox") || lower_name.starts_with("onedrive") ||
+            lower_name.starts_with("google drive") || lower_name.starts_with("icloud")
+    }
+}
+
+/// Carpetas estándar de `~/Library` que nunca deben borrarse enteras como carpeta de una app.
+pub fn is_standard_user_library_dir(lower_name: str) -> bool {
+    match lower_name {
+        "accounts" | "application scripts" | "application support" | "assistant" | "audio" |
+        "autosave information" | "biome" | "caches" | "calendars" | "callservices" | "cloudstorage" |
+        "colorpickers" | "colors" | "colorsync" | "compositions" | "containers" |
+        "contextual menu items" | "cookies" | "coredata" | "corefollowup" | "daemon containers" |
+        "developer" | "dictionaries" | "favorites" | "fontcollections" | "fonts" |
+        "frontboard" | "gamekit" | "group containers" | "homekit" | "httpstorages" |
+        "identityservices" | "input methods" | "internet plug-ins" | "keybindings" |
+        "keyboard" | "keyboard layouts" | "keyboardservices" | "keychains" |
+        "languagemodeling" | "launchagents" | "launchdaemons" | "logs" | "mail" | "messages" |
+        "metadata" | "mobile documents" | "passkit" | "personalizationportrait" |
+        "preferencepanes" | "preferences" | "printers" | "quicklook" | "reminders" | "safari" |
+        "saved application state" | "screen savers" | "scriptingadditions" | "services" |
+        "sharing" | "sounds" | "spelling" | "spotlight" | "stagedframeworks" | "suggestions" |
+        "syncedpreferences" | "trial" | "voices" | "webkit" | "workflows" => true
+        _ => lower_name.starts_with("com.apple.")
+    }
+}
+
 /// Lista blanca estricta de rutas permitidas según el ámbito de la operación.
 pub fn is_authorized_root(path: str, home_raw: str, scope: DeleteScope) -> bool {
     if is_protected_path(path, home_raw) { return false }
@@ -286,8 +324,32 @@ pub fn is_authorized_root(path: str, home_raw: str, scope: DeleteScope) -> bool 
                     "$home/Library/WebKit"
                     "$home/Library/Cookies"
                     "$home/Library/LaunchAgents"
+                    "$home/Library/Internet Plug-Ins"
+                    "$home/Library/PreferencePanes"
+                    "$home/Library/QuickLook"
+                    "$home/Library/Services"
+                    "$home/Library/Spotlight"
+                    "$home/Library/Contextual Menu Items"
+                    "$home/Library/Input Methods"
                 ] {
                     if path.starts_with("$allowed_user_lib/") { return true }
+                }
+                // Carpetas propias de apps en la raíz de `~/Library` (p. ej. `~/Library/Parallels`).
+                if is_direct_child(path, "$home/Library") {
+                    let name = std.text.ascii_lower_str(last_component(path))
+                    if !is_standard_user_library_dir(name) { return true }
+                }
+                // Carpetas o dotfiles propios de apps en `$home` (p. ej. `~/Parallels`, `~/.docker`).
+                if is_direct_child(path, home) {
+                    let name = std.text.ascii_lower_str(last_component(path))
+                    if !is_protected_home_entry(name) { return true }
+                }
+                // Directorios XDG estándar (`~/.config/<app>`, `~/.local/share/<app>`, `~/.cache/<app>`).
+                for xdg in ["$home/.config", "$home/.local/share", "$home/.cache"] {
+                    if is_direct_child(path, xdg) {
+                        let name = std.text.ascii_lower_str(last_component(path))
+                        if name != "macsweep" && name != "" { return true }
+                    }
                 }
             }
             // Nada de `/Library`: requiere administrador y MacSweep nunca lo mueve.

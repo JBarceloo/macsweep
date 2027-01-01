@@ -218,6 +218,36 @@ test "explorador: categoría, carpeta y vuelta atrás" {
     assert p.st.section == .History
 }
 
+test "explorador: doble clic abre carpeta, Tu Mac vuelve a la raiz y Resumen cambia de seccion" {
+    let p = p6_state()
+    // Desde Resumen, abrir una carpeta debe cambiar a la sección Explorador.
+    assert p.st.section == .Overview
+    p.st.handle_msg(.OpenFolder(p.movies))
+    assert p.st.section == .Explorer && p.st.explorer_node == p.movies
+
+    // Un clic selecciona en el inspector; un segundo clic rápido (doble clic) abre la carpeta.
+    p.st.explorer_search = "mont"
+    p.st.handle_msg(.InspectExplorerNode(p.edit))
+    assert p.st.explorer_inspected == p.edit && p.st.explorer_node == p.movies
+    p.st.handle_msg(.InspectExplorerNode(p.edit))
+    assert p.st.explorer_node == p.edit && p.st.explorer_search == "" && p.st.explorer_inspected == 0
+
+    // Pulsar un archivo desde el inspector abre su carpeta y lo selecciona.
+    p.st.handle_msg(.ExplorerRoot)
+    assert p.st.explorer_node == 0 && p.st.explorer_category is .None && p.st.explorer_tab == .Folders
+    p.st.handle_msg(.InspectInFolder(p.clip))
+    assert p.st.explorer_node == p.edit && p.st.explorer_inspected == p.clip
+
+    // Filtro de tamaño desde Más grandes vuelve a Carpetas y ResetExplorerFilters limpia todo.
+    p.st.handle_msg(.SetExplorerTab(1))
+    assert p.st.explorer_tab == .LargeFiles
+    p.st.handle_msg(.SetExplorerMinBytes(10_000_000_000))
+    assert p.st.explorer_tab == .Folders && p.st.explorer_min_bytes == 10_000_000_000
+    p.st.explorer_search = "nada"
+    p.st.handle_msg(.ResetExplorerFilters)
+    assert p.st.explorer_min_bytes == 0 && p.st.explorer_search == ""
+}
+
 test "Desinstalar desde el Explorador nunca acaba señalando otra app" {
     let p = p6_state()
     let apps = add_synth_p2(mut p.st.disk, 0, "Applications", true, 0)

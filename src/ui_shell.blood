@@ -139,7 +139,7 @@ priv fn draw_sidebar_disk_bar(vol: VolumeStats, pal: ui.Theme, theme: ui.tokens.
 priv fn topbar_title(s: AppState) -> (str, str) {
     match s.section {
         .Overview => ("Resumen", "")
-        .Explorer => ("Explorador", if s.explorer_tab == .LargeFiles { "Más grandes" } else { "Solo consulta" })
+        .Explorer => ("Explorador", if s.explorer_tab == .LargeFiles { "Más grandes" } else { "Doble clic para abrir" })
         .Caches => ("Limpieza segura", "")
         .Uninstaller => ("Desinstalar aplicaciones", "")
         .History => ("Historial de elementos enviados a la Papelera", "")

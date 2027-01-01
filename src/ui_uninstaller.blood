@@ -68,7 +68,8 @@ priv fn draw_app_list_column(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
             }
 
             if visible.is_empty() {
-                empty_state(mut v, "magnifyingglass", "Sin coincidencias", "No hay ninguna aplicación que coincida con la búsqueda.", s.theme, .None)
+                let clear_btn: Option<(str, Msg)> = if s.app_search.trim() != "" { .Some(("Ver todas", .SearchApps(""))) } else { .None }
+                empty_state(mut v, "magnifyingglass", "Sin coincidencias", "No hay ninguna aplicación que coincida con la búsqueda.", s.theme, move clear_btn)
                 return
             }
 
@@ -327,6 +328,9 @@ priv fn draw_app_items(s: AppState, app: InstalledApp, mode: UninstallMode, pal:
                     v.rect("${rkey}_sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
                     v.text("${rkey}_sz", app_size_label(s, it.bytes ?? 0, it.bytes is .None), mono_style(mut v, 12.0, FONT_MONO_SEMIBOLD, if locked { pal.muted } else { pal.text }))
                 }
+                if !locked && !it.selected && !s.show_app_details && it.reason != "" {
+                    wrapped(mut v, "${rkey}_hint", plain_reason(it.reason), 10.5, pal.muted)
+                }
                 if s.show_app_details {
                     let why = if locked {
                         if it.role == .SettingsAndData { "Son tus ajustes y datos." } else { "Puede guardar sesiones o datos de webs." }
@@ -393,6 +397,14 @@ priv fn draw_action_bar(s: AppState, app: InstalledApp, mode: UninstallMode, pal
             v.text("un_dh_l", "Irá a la Papelera", text_style(mut v, 12.0, FONT_MEDIUM, pal.muted))
             v.rect("sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
             v.text("un_dh_sz", upto_label(s, bytes, unmeasured), mono_style(mut v, 12.5, FONT_MONO_SEMIBOLD, pal.text))
+        }
+        let extra_review = app.review_bytes()
+        if extra_review > 0 {
+            v.row("un_bar_rev", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("un_rev_l", "Sin marcar (por revisar)", text_style(mut v, 11.0, FONT_BODY, pal.muted))
+                v.rect("sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
+                v.text("un_rev_sz", size_text(extra_review), mono_style(mut v, 11.0, FONT_MONO_MEDIUM, t.ochre_ink))
+            }
         }
         if app.is_running { wrapped(mut v, "un_bar_run", "Ciérrala para poder desinstalarla.", 11.5, t.terracotta_ink) }
         v.row("un_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>

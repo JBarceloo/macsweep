@@ -143,29 +143,69 @@ priv fn draw_explorer_subbar(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
 
     if stack_bar {
         v.col("exp_subbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(pad_x, 11.0) }) { mut v =>
-            draw_explorer_breadcrumb(can_back, scope_label, pal, s.theme, mut v)
+            draw_explorer_breadcrumb(s, can_back, scope_label, pal, s.theme, mut v)
             draw_explorer_pills(s, folders, mut v)
         }
     } else {
         v.row("exp_subbar", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(pad_x, 12.0) }) { mut v =>
-            draw_explorer_breadcrumb(can_back, scope_label, pal, s.theme, mut v)
+            draw_explorer_breadcrumb(s, can_back, scope_label, pal, s.theme, mut v)
             v.rect("sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
             draw_explorer_pills(s, folders, mut v)
         }
     }
 }
 
-priv fn draw_explorer_breadcrumb(can_back: bool, scope_label: str, pal: ui.Theme, theme: ui.tokens.Theme, mut v: ui.View<Msg>) {
-    v.row("bc", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+priv fn explorer_ancestors(s: AppState, node: u32) -> Vec<u32> {
+    let rev: Vec<u32> = []
+    let stop: u32 = if s.part_of(node) is .Some(p) { p.node } else { 0u32 }
+    let cur = s.disk.parent(node)
+    while cur != 0 {
+        rev.push(cur)
+        if cur == stop { break }
+        cur = s.disk.parent(cur)
+    }
+    let out: Vec<u32> = []
+    let n = rev.len()
+    for i in 0..n { out.push(rev[n - 1 - i]) }
+    out
+}
+
+priv fn draw_explorer_breadcrumb(s: AppState, can_back: bool, scope_label: str, pal: ui.Theme, theme: ui.tokens.Theme, mut v: ui.View<Msg>) {
+    let folders = s.explorer_tab == .Folders
+    let node = s.explorer_node
+    let crumb_st = v.style(ui.Style { hover_bg: .Some(tones(theme).hover), radius: 5.0, pad: ui.Insets.xy(4.0, 2.0) })
+    v.row("bc", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
         if can_back {
             icon_button(mut v, "exp_back", "chevron.left", "Atrás", 26.0, true, theme, .ExplorerBack)
         }
         v.system_symbol("mac", "laptopcomputer", 15.0, 12.5, 2, .Color { color: pal.muted })
         v.decorative()
-        let root_st = v.style(ui.Style { hover_bg: .Some(tones(theme).hover), radius: 5.0, pad: ui.Insets.xy(4.0, 2.0) })
-        v.row("bc_root", ui.Box { w: .Hug, h: .Hug, style: root_st }) { mut v =>
-            v.on_click(.SetExplorerTab(0))
+        v.row("bc_root", ui.Box { w: .Hug, h: .Hug, style: crumb_st }) { mut v =>
+            v.on_click(.ExplorerRoot)
             v.text("t", "Tu Mac", text_style(mut v, 12.5, FONT_SEMIBOLD, pal.text))
+        }
+        if folders && node != 0 {
+            let ancestors = explorer_ancestors(s, node)
+            if s.explorer_category is .Some(cat) {
+                v.text("sep_cat", "›", text_style(mut v, 12.5, FONT_BODY, pal.subtle))
+                v.row("bc_cat", ui.Box { w: .Hug, h: .Hug, style: crumb_st }) { mut v =>
+                    v.on_click(.OpenCategory(cat))
+                    v.text("t", cat.label(), text_style(mut v, 12.5, FONT_MEDIUM, pal.muted))
+                }
+            }
+            let start = if ancestors.len() > 2 { ancestors.len() - 2 } else { 0u64 }
+            if start > 0 {
+                v.text("sep_ell", "› …", text_style(mut v, 12.5, FONT_BODY, pal.subtle))
+            }
+            for i in start..ancestors.len() {
+                let anc = ancestors[i]
+                let (aname, _) = folder_display(s.disk.usual_path_of(anc), s.disk.name(anc), s.home, s.app_names)
+                v.text("sep_$i", "›", text_style(mut v, 12.5, FONT_BODY, pal.subtle))
+                v.row("bc_$i", ui.Box { w: .Hug, h: .Hug, style: crumb_st }) { mut v =>
+                    v.on_click(.OpenFolder(anc))
+                    v.text("t", ui.tokens.fit(aname, 18, .Middle), text_style(mut v, 12.5, FONT_MEDIUM, pal.muted))
+                }
+            }
         }
         v.text("sep", "›", text_style(mut v, 12.5, FONT_BODY, pal.subtle))
         v.text("cur", ui.tokens.fit(scope_label, 30, .Middle), text_style(mut v, 12.5, FONT_SEMIBOLD, pal.accent))
@@ -174,7 +214,7 @@ priv fn draw_explorer_breadcrumb(can_back: bool, scope_label: str, pal: ui.Theme
 
 priv fn draw_explorer_pills(s: AppState, folders: bool, mut v: ui.View<Msg>) {
     v.row("exp_pills", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-        filter_pill(mut v, "fp_all", "Todo", folders && s.explorer_min_bytes == 0, s.theme, if !folders { .SetExplorerTab(0) } else { .SetExplorerMinBytes(0) })
+        filter_pill(mut v, "fp_all", "Todo", folders && s.explorer_min_bytes == 0, s.theme, .SetExplorerMinBytes(0))
         filter_pill(mut v, "fp_10g", "Más de 10 GB", folders && s.explorer_min_bytes == 10_000_000_000, s.theme, .SetExplorerMinBytes(10_000_000_000))
         filter_pill(mut v, "fp_30g", "Más de 30 GB", folders && s.explorer_min_bytes == 30_000_000_000, s.theme, .SetExplorerMinBytes(30_000_000_000))
         filter_pill(mut v, "fp_lg", "Más grandes", !folders, s.theme, .SetExplorerTab(1))
@@ -191,7 +231,9 @@ priv fn draw_large_type_filters(s: AppState, mut v: ui.View<Msg>) {
 
 priv fn draw_explorer_table(s: AppState, entries: Vec<ExplorerEntry>, inspected: Option<u32>, pal: ui.Theme, mut v: ui.View<Msg>) {
     if entries.is_empty() {
-        empty_state(mut v, "magnifyingglass", "Sin resultados", "Prueba a cambiar el filtro o la búsqueda.", s.theme, if s.explorer_min_bytes > 0 { .Some(("Ver todo", .SetExplorerMinBytes(0))) } else { .None })
+        let has_filters = s.explorer_min_bytes > 0 || s.explorer_search.trim() != ""
+        let action: Option<(str, Msg)> = if has_filters { .Some(("Limpiar filtros", .ResetExplorerFilters)) } else { .None }
+        empty_state(mut v, "magnifyingglass", "Sin resultados", "Prueba a cambiar el filtro o la búsqueda.", s.theme, move action)
         return
     }
 
@@ -213,6 +255,7 @@ priv fn draw_explorer_table(s: AppState, entries: Vec<ExplorerEntry>, inspected:
             }
             v.text_box("h_bar", "PESO RELATIVO", .Fixed(bar_w), .Hug, text_style(mut v, 10.5, FONT_SEMIBOLD, pal.muted))
             right_text(mut v, "h_sz", "TAMAÑO", sz_w, 10.5, FONT_SEMIBOLD, pal.muted)
+            v.spacer("h_chev", .Fixed(14.0), .Fixed(1.0))
         }
 
         for i in 0..show_count {
@@ -220,6 +263,7 @@ priv fn draw_explorer_table(s: AppState, entries: Vec<ExplorerEntry>, inspected:
             let e = entries[i]
             let is_inspected = inspected == .Some(e.node)
             let covered = s.is_covered(e.node)
+            let is_dir = s.disk.is_dir(e.node)
             let row_bg: Option<ui.Color> = if covered { .Some(t.ice_bg) } else if is_inspected { .Some(t.row_selected) } else { .None }
             let row_st = v.style(ui.Style {
                 bg: row_bg
@@ -233,9 +277,7 @@ priv fn draw_explorer_table(s: AppState, entries: Vec<ExplorerEntry>, inspected:
             v.row("er_$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
                 v.on_click(.InspectExplorerNode(e.node))
                 v.describe_label("${e.title}, ${e.category}, ${size_text(e.bytes)}")
-                if s.pick(e.node) is .Free {
-                    draw_pick(s, e.node, e.title, mut v)
-                }
+                draw_pick(s, e.node, e.title, mut v)
                 v.system_symbol("ico", e.symbol, 18.0, 14.0, 2, .Color { color: accent_c })
                 v.decorative()
                 v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
@@ -252,6 +294,12 @@ priv fn draw_explorer_table(s: AppState, entries: Vec<ExplorerEntry>, inspected:
                 }
                 meter(mut v, "bar", .Fixed(bar_w), share(e.bytes, largest), accent_c, "${percent_text(e.bytes, largest)}", s.theme)
                 right_mono(mut v, "sz", size_text(e.bytes), sz_w, 12.5, FONT_MONO_SEMIBOLD, size_c)
+                if is_dir {
+                    v.system_symbol("chev", "chevron.right", 14.0, 10.0, 2, .Color { color: pal.subtle })
+                    v.decorative()
+                } else {
+                    v.spacer("chev", .Fixed(14.0), .Fixed(14.0))
+                }
             }
         }
 
@@ -324,15 +372,18 @@ priv fn draw_explorer_inspector(s: AppState, inspected: Option<u32>, pal: ui.The
                             radius: 10.0
                             pad: ui.Insets.all(13.0)
                         })
-                        v.col("inside_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: box_st }) { mut v =>
+                        v.col("inside_card", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: box_st }) { mut v =>
                             v.text("ic_h", "Elementos más grandes dentro", text_style(mut v, 12.0, FONT_SEMIBOLD, pal.text))
+                            let kid_st = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(6.0, 4.0) })
                             for k in 0..std.num.min(kids.len(), 5) {
                                 let kn = kids[k]
                                 let (kn_name, _) = folder_display(s.disk.usual_path_of(kn), s.disk.name(kn), s.home, s.app_names)
-                                v.row("ik_$k", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                                    v.text("n", ui.tokens.fit(kn_name, 22, .Middle), text_style(mut v, 12.0, FONT_BODY, pal.muted))
+                                v.row("ik_$k", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: kid_st }) { mut v =>
+                                    v.on_click(.InspectInFolder(kn))
+                                    v.describe_label("Abrir $kn_name, ${size_text(s.disk.bytes(kn))}")
+                                    v.text("n", ui.tokens.fit(kn_name, 22, .Middle), text_style(mut v, 12.0, FONT_BODY, pal.text))
                                     v.rect("sp", ui.Box { w: .Fill, h: .Fixed(1.0) })
-                                    v.text("b", size_text(s.disk.bytes(kn)), mono_style(mut v, 11.5, FONT_MONO_SEMIBOLD, pal.text))
+                                    v.text("b", size_text(s.disk.bytes(kn)), mono_style(mut v, 11.5, FONT_MONO_SEMIBOLD, pal.muted))
                                 }
                             }
                         }

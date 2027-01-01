@@ -282,8 +282,27 @@ pub fn is_generic_app_name(name: str) -> bool {
         "tools" | "utils" | "utilities" | "helper" | "agent" | "client" | "desktop" |
         "viewer" | "player" | "editor" | "studio" | "server" | "manager" | "updater" |
         "installer" | "launcher" | "system" | "library" | "shared" | "common" | "uninstall" |
-        "apple" | "macos" | "finder" | "safari" | "calendar" | "messages" | "home" => true
+        "apple" | "macos" | "finder" | "safari" | "calendar" | "messages" | "home" |
+        "code" | "work" | "data" | "apps" | "main" | "console" | "core" | "base" |
+        "cloud" | "drive" | "sync" | "backup" | "media" | "video" | "audio" | "photo" |
+        "image" | "images" | "browser" | "terminal" | "shell" | "cache" | "caches" |
+        "config" | "local" | "logs" | "temp" | "test" | "demo" | "sample" | "default" => true
         _ => false
+    }
+}
+
+/// Fabricantes o prefijos multi-producto que nunca identifican por sí solos a una única app.
+priv fn is_generic_vendor(seg: str) -> bool {
+    let lower = std.text.ascii_lower_str(seg)
+    if lower.len() < 4 { return true }
+    match lower {
+        "apple" | "google" | "microsoft" | "adobe" | "jetbrains" | "meta" | "facebook" |
+        "amazon" | "github" | "gitlab" | "atlassian" | "mozilla" | "electron" | "chromium" |
+        "apache" | "oracle" | "cisco" | "intel" | "nvidia" | "todesktop" | "thebrowser" |
+        "tinyspeck" | "example" | "company" | "software" | "studios" | "games" | "labs" |
+        "mobile" | "macapp" | "macos" | "desktop" | "client" | "open" | "free" | "keepcoder" |
+        "project" | "foundation" | "group" | "team" | "shared" | "personal" | "user" => true
+        _ => is_generic_app_name(lower)
     }
 }
 
@@ -312,6 +331,12 @@ struct Ownership {
     owner: std.Map<str, u64> = std.Map.new()
     ambiguous: std.Set<str> = std.Set.new()
     ids: Vec<str> = []
+    /// Prefijos padre (`a.b.c` para IDs de 4+ segmentos, o `a.b` cuando el fabricante es exclusivo).
+    secondary_owner: std.Map<str, u64> = std.Map.new()
+    secondary_ambiguous: std.Set<str> = std.Set.new()
+    secondary_ids: Vec<str> = []
+    /// Número de apps instaladas por fabricante (`a.b`).
+    vendor_counts: std.Map<str, u64> = std.Map.new()
     group_owners: std.Map<str, u64> = std.Map.new()
     groups_complete: bool = true
 }
@@ -325,6 +350,16 @@ priv fn Ownership.register(mut o: Ownership, id: str, idx: u64) {
     }
 }
 
+priv fn Ownership.register_secondary(mut o: Ownership, prefix: str, idx: u64) {
+    if o.owner.contains(prefix) { return }
+    if o.secondary_owner.lookup(prefix) is .Some(prev) {
+        if prev != idx { let _ = o.secondary_ambiguous.insert(prefix.clone()) }
+    } else {
+        o.secondary_owner.insert(prefix.clone(), idx)
+        o.secondary_ids.push(prefix.clone())
+    }
+}
+
 /// Dueño único de `entry`; `.None` si el identificador ganador es ambiguo o la app no admite restos.
 priv fn Ownership.resolve(o: Ownership, entry: str, apps: Vec<InstalledApp>) -> Option<(u64, str)> {
     let .Some(id) = best_matching_bundle_id(entry, o.ids) else { return .None }
@@ -332,6 +367,15 @@ priv fn Ownership.resolve(o: Ownership, entry: str, apps: Vec<InstalledApp>) -> 
     let .Some(idx) = o.owner.lookup(id) else { return .None }
     if !apps[idx].can_have_related() { return .None }
     .Some((idx, id))
+}
+
+/// Emparejamiento secundario por prefijo padre/fabricante exclusivo (siempre desmarcado para revisar).
+priv fn Ownership.resolve_secondary(o: Ownership, entry: str, apps: Vec<InstalledApp>) -> Option<(u64, str)> {
+    let .Some(prefix) = best_matching_bundle_id(entry, o.secondary_ids) else { return .None }
+    if o.secondary_ambiguous.contains(prefix) || o.ambiguous.contains(prefix) { return .None }
+    let .Some(idx) = o.secondary_owner.lookup(prefix) else { return .None }
+    if !apps[idx].can_have_related() || apps[idx].has_shared_id { return .None }
+    .Some((idx, prefix))
 }
 
 pub fn discover_apps_in(roots: DiscoveryRoots, running: RunningAppsInfo, d: Option<view Disk>) -> Vec<InstalledApp> needs { std.sys.Fs, std.os.Libc, MacOs } {
@@ -379,6 +423,19 @@ pub fn discover_apps_in(roots: DiscoveryRoots, running: RunningAppsInfo, d: Opti
     }
     for idx in counted {
         let lower_id = std.text.ascii_lower_str(apps[idx].bundle_id)
+        if lower_id != "" {
+            let parts = lower_id.split(".")
+            if parts.len() >= 2 {
+                let v = "${parts[0]}.${parts[1]}"
+                own.vendor_counts.insert(v.clone(), (own.vendor_counts.get(v) ?? 0) + 1)
+                if parts.len() >= 4 {
+                    own.register_secondary("${parts[0]}.${parts[1]}.${parts[2]}", idx)
+                }
+                if parts.len() >= 3 && !is_generic_vendor(parts[1]) {
+                    own.register_secondary(v, idx)
+                }
+            }
+        }
         for eid in apps[idx].extra_ids {
             let le = std.text.ascii_lower_str(eid)
             if !is_shared_component_id(le) { own.register(le, idx) }
@@ -420,6 +477,13 @@ pub fn discover_apps_in(roots: DiscoveryRoots, running: RunningAppsInfo, d: Opti
             ("$lib/Application Support", .SettingsAndData)
             ("$lib/Containers", .SettingsAndData)
             ("$lib/Application Scripts", .SettingsAndData)
+            ("$lib/Internet Plug-Ins", .SettingsAndData)
+            ("$lib/PreferencePanes", .SettingsAndData)
+            ("$lib/QuickLook", .SettingsAndData)
+            ("$lib/Services", .SettingsAndData)
+            ("$lib/Spotlight", .SettingsAndData)
+            ("$lib/Contextual Menu Items", .SettingsAndData)
+            ("$lib/Input Methods", .SettingsAndData)
         ]
         // Primero los grupos de la firma: un grupo exclusivo manda sobre la coincidencia por nombre.
         for dir in ["$lib/Group Containers", "$lib/Application Scripts"] {
@@ -434,7 +498,8 @@ pub fn discover_apps_in(roots: DiscoveryRoots, running: RunningAppsInfo, d: Opti
         let entries = list_checked(agents, roots, mut notes)
         match_launch_agents(agents, entries, false, own, mut apps, d)
         match_vendor_rules(home, mut apps, d)
-        match_name_only_dirs(roots, mut apps, mut notes, d)
+        match_name_only_dirs(roots, own, mut apps, mut notes, d)
+        match_home_and_xdg_dirs(roots, own, mut apps, d)
     }
 
     let data_incomplete = home == "" || !roots.has_fda || notes.len() > notes_before_user
@@ -692,25 +757,40 @@ priv fn match_library_dir(
     for e in entries {
         let name = e.name
         if name == "" || name.starts_with(".") { continue }
-        let .Some((app_idx, id)) = own.resolve(name, apps) else { continue }
         let lower = std.text.ascii_lower_str(name)
-        // Un grupo declarado por otra app (o por varias) no se atribuye por su nombre.
         let declared_by = own.group_owners.get(lower) ?? 0
-        if declared_by > 1 || (declared_by == 1 && !app_declares_group(apps[app_idx], lower)) { continue }
         let full = "$dir/$name"
-        if app_already_has_path(apps[app_idx], full) { continue }
-        let v = judge_id_match(lower, id, apps[app_idx], by_host)
-        let selected = v.selected && (declared_by == 0 || own.groups_complete)
-        apps[app_idx].related.push(AppRelatedFile {
-            path: full.clone()
-            is_dir: e.kind == .Dir
-            bytes: measure_path_bytes(full, d)
-            role
-            confidence: v.confidence
-            reason: v.reason.clone()
-            selected
-            needs_admin
-        })
+        if own.resolve(name, apps) is .Some((app_idx, id)) {
+            // Un grupo declarado por otra app (o por varias) no se atribuye por su nombre.
+            if declared_by > 1 || (declared_by == 1 && !app_declares_group(apps[app_idx], lower)) { continue }
+            if app_already_has_path(apps[app_idx], full) { continue }
+            let v = judge_id_match(lower, id, apps[app_idx], by_host)
+            let selected = v.selected && (declared_by == 0 || own.groups_complete)
+            apps[app_idx].related.push(AppRelatedFile {
+                path: full.clone()
+                is_dir: e.kind == .Dir
+                bytes: measure_path_bytes(full, d)
+                role
+                confidence: v.confidence
+                reason: v.reason.clone()
+                selected
+                needs_admin
+            })
+            continue
+        }
+        if declared_by == 0 && own.resolve_secondary(name, apps) is .Some((app_idx, prefix)) {
+            if app_already_has_path(apps[app_idx], full) { continue }
+            apps[app_idx].related.push(AppRelatedFile {
+                path: full.clone()
+                is_dir: e.kind == .Dir
+                bytes: measure_path_bytes(full, d)
+                role
+                confidence: .BundleIdPrefix
+                reason: "Comparte el identificador del fabricante ($prefix) — revísalo"
+                selected: false
+                needs_admin
+            })
+        }
     }
 }
 
@@ -908,40 +988,137 @@ priv fn claimed_by_any(apps: Vec<InstalledApp>, path: str) -> bool {
     false
 }
 
-/// Tabla corta de carpetas de fabricante verificadas por ruta exacta.
+priv struct VendorExtra {
+    path: str
+    role: AppItemRole
+    selected: bool = true
+    reason: str = ""
+}
+
+/// Tabla de carpetas oficiales conocidas que usan rutas o nombres no deducibles por ID.
 priv fn match_vendor_rules(home: str, mut apps: Vec<InstalledApp>, d: Option<view Disk>) needs { std.sys.Fs, std.os.Libc } {
-    let as_dir = "$home/Library/Application Support"
-    let ca_dir = "$home/Library/Caches"
+    let lib = "$home/Library"
+    let as_dir = "$lib/Application Support"
+    let ca_dir = "$lib/Caches"
     for idx in 0..apps.len() {
         if !apps[idx].can_have_related() || apps[idx].has_shared_id { continue }
         let lid = std.text.ascii_lower_str(apps[idx].bundle_id)
-        let extras: Vec<(str, AppItemRole)> = match lid {
-            "com.google.chrome" => [("$as_dir/Google/Chrome", .SettingsAndData), ("$ca_dir/Google/Chrome", .Cache)]
-            "org.mozilla.firefox" => [("$as_dir/Firefox", .SettingsAndData), ("$ca_dir/Firefox", .Cache)]
-            "com.brave.browser" => [("$as_dir/BraveSoftware/Brave-Browser", .SettingsAndData), ("$ca_dir/BraveSoftware/Brave-Browser", .Cache)]
-            "com.microsoft.edgemac" => [("$as_dir/Microsoft Edge", .SettingsAndData), ("$ca_dir/Microsoft Edge", .Cache)]
-            "com.microsoft.vscode" => [("$as_dir/Code", .SettingsAndData)]
-            "md.obsidian" => [("$as_dir/obsidian", .SettingsAndData)]
-            "com.tinyspeck.slackmacgap" => [("$as_dir/Slack", .SettingsAndData)]
-            "com.hnc.discord" => [("$as_dir/discord", .SettingsAndData)]
-            "com.spotify.client" => [("$as_dir/Spotify", .SettingsAndData)]
-            "com.figma.desktop" => [("$as_dir/Figma", .SettingsAndData)]
-            "com.todesktop.230313mzl4w4u92" => [("$as_dir/Cursor", .SettingsAndData)]
-            "company.thebrowser.browser" => [("$as_dir/Arc", .SettingsAndData)]
+        let extras: Vec<VendorExtra> = match lid {
+            "com.google.chrome" => [
+                VendorExtra { path: "$as_dir/Google/Chrome", role: .SettingsAndData }
+                VendorExtra { path: "$ca_dir/Google/Chrome", role: .Cache }
+            ]
+            "org.mozilla.firefox" => [
+                VendorExtra { path: "$as_dir/Firefox", role: .SettingsAndData }
+                VendorExtra { path: "$ca_dir/Firefox", role: .Cache }
+            ]
+            "com.brave.browser" => [
+                VendorExtra { path: "$as_dir/BraveSoftware/Brave-Browser", role: .SettingsAndData }
+                VendorExtra { path: "$ca_dir/BraveSoftware/Brave-Browser", role: .Cache }
+            ]
+            "com.microsoft.edgemac" => [
+                VendorExtra { path: "$as_dir/Microsoft Edge", role: .SettingsAndData }
+                VendorExtra { path: "$ca_dir/Microsoft Edge", role: .Cache }
+            ]
+            "com.microsoft.vscode" => [
+                VendorExtra { path: "$as_dir/Code", role: .SettingsAndData }
+                VendorExtra { path: "$home/.vscode", role: .SettingsAndData, selected: false, reason: "Extensiones de VS Code en tu carpeta personal — revísalo antes de marcar" }
+            ]
+            "md.obsidian" => [VendorExtra { path: "$as_dir/obsidian", role: .SettingsAndData }]
+            "com.tinyspeck.slackmacgap" => [VendorExtra { path: "$as_dir/Slack", role: .SettingsAndData }]
+            "com.hnc.discord" => [VendorExtra { path: "$as_dir/discord", role: .SettingsAndData }]
+            "com.spotify.client" => [VendorExtra { path: "$as_dir/Spotify", role: .SettingsAndData }]
+            "com.figma.desktop" => [VendorExtra { path: "$as_dir/Figma", role: .SettingsAndData }]
+            "com.todesktop.230313mzl4w4u92" => [
+                VendorExtra { path: "$as_dir/Cursor", role: .SettingsAndData }
+                VendorExtra { path: "$home/.cursor", role: .SettingsAndData, selected: false, reason: "Extensiones y ajustes de Cursor en tu carpeta personal — revísalo antes de marcar" }
+            ]
+            "com.exafunction.windsurf" => [
+                VendorExtra { path: "$as_dir/Windsurf", role: .SettingsAndData }
+                VendorExtra { path: "$home/.windsurf", role: .SettingsAndData, selected: false, reason: "Extensiones de Windsurf en tu carpeta personal — revísalo antes de marcar" }
+            ]
+            "company.thebrowser.browser" => [VendorExtra { path: "$as_dir/Arc", role: .SettingsAndData }]
+            "com.parallels.desktop.console" => [
+                VendorExtra { path: "$home/Parallels", role: .SettingsAndData, selected: false, reason: "Máquinas virtuales de Parallels Desktop en tu carpeta personal — revísalo antes de marcar" }
+                VendorExtra { path: "$home/Applications (Parallels)", role: .SettingsAndData, selected: false, reason: "Accesos directos de apps de Windows creados por Parallels — revísalo antes de marcar" }
+                VendorExtra { path: "$lib/Parallels", role: .SettingsAndData }
+                VendorExtra { path: "$lib/Preferences/Parallels", role: .SettingsAndData }
+            ]
+            "com.vmware.fusion" => [
+                VendorExtra { path: "$home/Virtual Machines.localized", role: .SettingsAndData, selected: false, reason: "Máquinas virtuales de VMware Fusion en tu carpeta personal — revísalo antes de marcar" }
+                VendorExtra { path: "$home/Virtual Machines", role: .SettingsAndData, selected: false, reason: "Máquinas virtuales de VMware Fusion en tu carpeta personal — revísalo antes de marcar" }
+                VendorExtra { path: "$as_dir/VMware Fusion", role: .SettingsAndData }
+                VendorExtra { path: "$lib/Preferences/VMware Fusion", role: .SettingsAndData }
+            ]
+            "org.virtualbox.app.virtualbox" => [
+                VendorExtra { path: "$home/VirtualBox VMs", role: .SettingsAndData, selected: false, reason: "Máquinas virtuales de VirtualBox en tu carpeta personal — revísalo antes de marcar" }
+                VendorExtra { path: "$lib/VirtualBox", role: .SettingsAndData }
+            ]
+            "com.docker.docker" => [
+                VendorExtra { path: "$home/.docker", role: .SettingsAndData, selected: false, reason: "Configuración y datos de Docker en tu carpeta personal — revísalo antes de marcar" }
+            ]
+            "dev.kdrag0n.macvirt" | "dev.orbstack.orbstack" => [
+                VendorExtra { path: "$home/.orbstack", role: .SettingsAndData, selected: false, reason: "Datos internos de OrbStack en tu carpeta personal — revísalo antes de marcar" }
+                VendorExtra { path: "$home/OrbStack", role: .SettingsAndData, selected: false, reason: "Volúmenes de OrbStack en tu carpeta personal — revísalo antes de marcar" }
+            ]
+            "com.electron.ollama" => [
+                VendorExtra { path: "$home/.ollama", role: .SettingsAndData, selected: false, reason: "Modelos descargados de Ollama en tu carpeta personal — revísalo antes de marcar" }
+            ]
+            "ai.elementlabs.lmstudio" => [
+                VendorExtra { path: "$home/.lmstudio", role: .SettingsAndData, selected: false, reason: "Modelos y datos de LM Studio en tu carpeta personal — revísalo antes de marcar" }
+                VendorExtra { path: "$home/.cache/lm-studio", role: .Cache, selected: false, reason: "Caché de LM Studio en tu carpeta personal — revísalo antes de marcar" }
+            ]
+            "com.valvesoftware.steam" => [
+                VendorExtra { path: "$as_dir/Steam", role: .SettingsAndData, selected: false, reason: "Juegos y datos locales de Steam — revísalo antes de marcar" }
+            ]
+            "com.google.android.studio" => [
+                VendorExtra { path: "$lib/Android", role: .SettingsAndData, selected: false, reason: "SDK y emuladores de Android Studio — revísalo antes de marcar" }
+                VendorExtra { path: "$home/.android", role: .SettingsAndData, selected: false, reason: "Emuladores y claves de Android en tu carpeta personal — revísalo antes de marcar" }
+            ]
+            "dev.zed.zed" => [
+                VendorExtra { path: "$home/.config/zed", role: .SettingsAndData, selected: false, reason: "Configuración de Zed en ~/.config — revísalo antes de marcar" }
+            ]
+            "us.zoom.xos" => [
+                VendorExtra { path: "$as_dir/zoom.us", role: .SettingsAndData }
+                VendorExtra { path: "$home/.zoomus", role: .SettingsAndData, selected: false, reason: "Datos de Zoom en tu carpeta personal — revísalo antes de marcar" }
+            ]
+            "com.postmanlabs.mac" => [
+                VendorExtra { path: "$as_dir/Postman", role: .SettingsAndData }
+                VendorExtra { path: "$home/Postman", role: .SettingsAndData, selected: false, reason: "Colecciones de Postman en tu carpeta personal — revísalo antes de marcar" }
+            ]
+            "org.jkiss.dbeaver.core.product" => [
+                VendorExtra { path: "$lib/DBeaverData", role: .SettingsAndData, selected: false, reason: "Conexiones y espacios de trabajo de DBeaver — revísalo antes de marcar" }
+            ]
+            "ru.keepcoder.telegram" => [VendorExtra { path: "$as_dir/Telegram Desktop", role: .SettingsAndData }]
+            "net.whatsapp.whatsapp" => [VendorExtra { path: "$as_dir/WhatsApp", role: .SettingsAndData }]
+            "notion.id" => [VendorExtra { path: "$as_dir/Notion", role: .SettingsAndData }]
+            "com.linear" => [VendorExtra { path: "$as_dir/Linear", role: .SettingsAndData }]
+            "com.obsproject.obs-studio" => [VendorExtra { path: "$as_dir/obs-studio", role: .SettingsAndData }]
+            "org.blenderfoundation.blender" => [VendorExtra { path: "$as_dir/Blender", role: .SettingsAndData }]
             _ => []
         }
         // Otras ediciones de Firefox usan la misma carpeta de perfiles.
         let shared_folder = lid == "org.mozilla.firefox" && has_other_with_prefix(apps, idx, "org.mozilla.")
-        for (p, role) in extras {
-            if (std.sys.Fs.exists(p) ?? false) && !claimed_by_any(apps, p) {
+        for ex in extras {
+            if (std.sys.Fs.exists(ex.path) ?? false) && !claimed_by_any(apps, ex.path) {
+                let st_kind = probe_path(ex.path)
+                if st_kind != .Present { continue }
+                let is_dir = if inspect_for_plan(ex.path) is .Some((_, _, dflag)) { dflag } else { true }
+                let reason = if shared_folder {
+                    "Carpeta que comparten varias ediciones de Firefox instaladas — revísalo"
+                } else if ex.reason != "" {
+                    ex.reason.clone()
+                } else {
+                    "Carpeta oficial conocida de esta aplicación"
+                }
                 apps[idx].related.push(AppRelatedFile {
-                    path: p.clone()
-                    is_dir: true
-                    bytes: measure_path_bytes(p, d)
-                    role
+                    path: ex.path.clone()
+                    is_dir
+                    bytes: measure_path_bytes(ex.path, d)
+                    role: ex.role
                     confidence: .VendorRule
-                    reason: if shared_folder { "Carpeta que comparten varias ediciones de Firefox instaladas — revísalo" } else { "Carpeta oficial conocida de esta aplicación" }
-                    selected: !shared_folder
+                    reason
+                    selected: ex.selected && !shared_folder
                 })
             }
         }
@@ -955,59 +1132,270 @@ priv fn has_other_with_prefix(apps: Vec<InstalledApp>, me: u64, prefix: str) -> 
     false
 }
 
-/// Nombres bajo los que una app puede guardar datos: el suyo y el de sus apps internas homónimas.
-priv fn candidate_names(app: InstalledApp) -> Vec<str> {
-    let own = std.text.ascii_lower_str(app.name)
-    let out: Vec<str> = [own.clone()]
+priv fn push_unique_token(mut out: Vec<str>, tok: str) {
+    let t = tok.trim()
+    if t.len() >= 4 && !is_generic_app_name(t) && !out.contains(t) { out.push(t) }
+}
+
+/// Nombres y variantes bajo los que una app suele guardar datos:
+/// nombre real, apps internas homónimas, forma sin sufijos («Desktop», «for Mac»…),
+/// slug con guiones/sin espacios y tokens del `bundle_id` cuando son exclusivos.
+priv fn candidate_names(app: InstalledApp, own: Ownership) -> Vec<str> {
+    let own_name = std.text.ascii_lower_str(app.name)
+    let out: Vec<str> = []
+    if own_name != "" { out.push(own_name.clone()) }
     for n in app.nested_names {
         let ln = std.text.ascii_lower_str(n)
-        if ln.starts_with("$own ") && !out.contains(ln) { out.push(ln) }
+        if ln.starts_with("$own_name ") && !out.contains(ln) { out.push(ln) }
+    }
+    for suffix in [" desktop", " for mac", " app", " client", " mac", " edition", " pro", " lite"] {
+        if own_name.ends_with(suffix) {
+            let base = own_name[0..own_name.len() - suffix.len()].trim()
+            if !is_generic_vendor(base) { push_unique_token(mut out, base) }
+        }
+    }
+    if own_name.contains(" ") {
+        push_unique_token(mut out, own_name.replace(" ", "-"))
+        push_unique_token(mut out, own_name.replace(" ", ""))
+    }
+    let lid = std.text.ascii_lower_str(app.bundle_id)
+    let parts = lid.split(".")
+    if parts.len() >= 3 {
+        let product = parts[2]
+        if !is_generic_vendor(product) { push_unique_token(mut out, product) }
+        let vendor_key = "${parts[0]}.${parts[1]}"
+        if (own.vendor_counts.get(vendor_key) ?? 0) == 1 && !is_generic_vendor(parts[1]) {
+            push_unique_token(mut out, parts[1])
+        }
     }
     out
 }
 
-/// Coincidencia solo por nombre exacto en carpetas acotadas. Siempre desmarcada.
-priv fn match_name_only_dirs(roots: DiscoveryRoots, mut apps: Vec<InstalledApp>, mut notes: Vec<str>, d: Option<view Disk>) needs { std.sys.Fs, std.os.Libc } {
-    let home = roots.home.clone()
+priv fn collect_claimed_paths(apps: Vec<InstalledApp>) -> std.Set<str> {
+    let claimed: std.Set<str> = std.Set.new()
+    for idx in 0..apps.len() {
+        for r in apps[idx].related { let _ = claimed.insert(std.text.ascii_lower_str(r.path)) }
+    }
+    claimed
+}
+
+priv fn build_name_maps(apps: Vec<InstalledApp>, own: Ownership) -> (std.Map<str, u64>, std.Set<str>) {
     let name_counts: std.Map<str, u64> = std.Map.new()
     let dup_names: std.Set<str> = std.Set.new()
     for idx in 0..apps.len() {
-        for n in candidate_names(apps[idx]) {
+        for n in candidate_names(apps[idx], own) {
             name_counts.insert(n.clone(), (name_counts.get(n) ?? 0) + 1)
             if apps[idx].has_duplicate_id { let _ = dup_names.insert(n.clone()) }
         }
     }
-    let dirs: Vec<(str, AppItemRole)> = [
-        ("$home/Library/Application Support", .SettingsAndData)
-        ("$home/Library/Caches", .Cache)
-        ("$home/Library/Logs", .Cache)
+    (move name_counts, move dup_names)
+}
+
+/// Coincidencia por nombre en carpetas de Biblioteca (nivel 1, nivel 2 `<Fabricante>/<App>` y raíz de `~/Library`).
+/// Siempre desmarcada para revisión.
+priv fn match_name_only_dirs(roots: DiscoveryRoots, own: Ownership, mut apps: Vec<InstalledApp>, mut notes: Vec<str>, d: Option<view Disk>) needs { std.sys.Fs, std.os.Libc } {
+    let home = roots.home.clone()
+    let (name_counts, dup_names) = build_name_maps(apps, own)
+    let dirs: Vec<(str, AppItemRole, bool)> = [
+        ("$home/Library/Application Support", .SettingsAndData, true)
+        ("$home/Library/Caches", .Cache, true)
+        ("$home/Library/Logs", .Cache, true)
+        ("$home/Library/Preferences", .SettingsAndData, false)
+        ("$home/Library/WebKit", .Cache, false)
+        ("$home/Library/HTTPStorages", .Cache, false)
+        ("$home/Library/Saved Application State", .Cache, false)
     ]
-    for (dir, role) in dirs {
+    for (dir, role, scan_nested) in dirs {
         let entries = list_checked(dir, roots, mut notes)
         let by_lower: std.Map<str, (str, bool)> = std.Map.new()
         for e in entries {
             by_lower.insert(std.text.ascii_lower_str(e.name), (e.name.clone(), e.kind == .Dir))
         }
-        // Lo que ya tiene dueño por identificador o regla no se vuelve a proponer por nombre.
-        let claimed: std.Set<str> = std.Set.new()
-        for idx in 0..apps.len() {
-            for r in apps[idx].related { let _ = claimed.insert(std.text.ascii_lower_str(r.path)) }
-        }
+        let claimed = collect_claimed_paths(apps)
         for idx in 0..apps.len() {
             if !apps[idx].can_have_related() { continue }
-            for ln in candidate_names(apps[idx]) {
+            for ln in candidate_names(apps[idx], own) {
                 if is_generic_app_name(ln) || dup_names.contains(ln) { continue }
-                let .Some((actual_name, is_dir)) = by_lower.lookup(ln) else { continue }
-                let full = "$dir/$actual_name"
+                let candidates_key: Vec<str> = [ln.clone()]
+                if dir.ends_with("/Preferences") { candidates_key.push("$ln.plist") }
+                if dir.ends_with("/Saved Application State") { candidates_key.push("$ln.savedstate") }
+                for key in candidates_key {
+                    let .Some((actual_name, is_dir)) = by_lower.lookup(key) else { continue }
+                    let full = "$dir/$actual_name"
+                    if claimed.contains(std.text.ascii_lower_str(full)) || app_already_has_path(apps[idx], full) { continue }
+                    let repeated = (name_counts.get(ln) ?? 0) > 1
+                    apps[idx].related.push(AppRelatedFile {
+                        path: full.clone()
+                        is_dir
+                        bytes: measure_path_bytes(full, d)
+                        role
+                        confidence: .NameOnly
+                        reason: if repeated { "Otra app instalada tiene el mismo nombre: puede ser suya — revísalo" } else { "Coincide solo por nombre — revísalo antes de marcar" }
+                    })
+                }
+            }
+        }
+        // Nivel 2: `Application Support/<Fabricante>/<App>`, `Caches/<Fabricante>/<App>`, `Logs/<Fabricante>/<App>`.
+        if scan_nested {
+            let claimed2 = collect_claimed_paths(apps)
+            for e in entries {
+                if e.kind != .Dir || e.name == "" || e.name.starts_with(".") { continue }
+                let vendor_dir = "$dir/${e.name}"
+                let vlow = std.text.ascii_lower_str(e.name)
+                if vlow.starts_with("com.apple.") || vlow == "mobilesync" || vlow == "clouddocs" ||
+                    vlow == "addressbook" || vlow == "com.apple.tcc" || claimed2.contains(std.text.ascii_lower_str(vendor_dir)) {
+                    continue
+                }
+                let sub_entries = try { std.sys.Fs.list(vendor_dir)? } catch { std.sys.IoError { .. } => [] }
+                let sub_by_lower: std.Map<str, (str, bool)> = std.Map.new()
+                for se in sub_entries {
+                    if se.name != "" && !se.name.starts_with(".") {
+                        sub_by_lower.insert(std.text.ascii_lower_str(se.name), (se.name.clone(), se.kind == .Dir))
+                    }
+                }
+                for idx in 0..apps.len() {
+                    if !apps[idx].can_have_related() { continue }
+                    for ln in candidate_names(apps[idx], own) {
+                        if is_generic_app_name(ln) || dup_names.contains(ln) || (name_counts.get(ln) ?? 0) != 1 { continue }
+                        let .Some((actual_sub, is_dir)) = sub_by_lower.lookup(ln) else { continue }
+                        let full = "$vendor_dir/$actual_sub"
+                        if claimed2.contains(std.text.ascii_lower_str(full)) || app_already_has_path(apps[idx], full) { continue }
+                        apps[idx].related.push(AppRelatedFile {
+                            path: full.clone()
+                            is_dir
+                            bytes: measure_path_bytes(full, d)
+                            role
+                            confidence: .NameOnly
+                            reason: "Subcarpeta dentro de «${e.name}» que coincide con el nombre de la app — revísalo antes de marcar"
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Carpetas propias en la raíz de `~/Library` (p. ej. `~/Library/Parallels`, `~/Library/VirtualBox`).
+    let lib_root = "$home/Library"
+    let lib_entries = try { std.sys.Fs.list(lib_root)? } catch { std.sys.IoError { .. } => [] }
+    let lib_by_lower: std.Map<str, (str, bool)> = std.Map.new()
+    for e in lib_entries {
+        let low = std.text.ascii_lower_str(e.name)
+        if e.name != "" && !e.name.starts_with(".") && !is_standard_user_library_dir(low) {
+            lib_by_lower.insert(low, (e.name.clone(), e.kind == .Dir))
+        }
+    }
+    let claimed_lib = collect_claimed_paths(apps)
+    for idx in 0..apps.len() {
+        if !apps[idx].can_have_related() { continue }
+        for ln in candidate_names(apps[idx], own) {
+            if is_generic_app_name(ln) || dup_names.contains(ln) || (name_counts.get(ln) ?? 0) != 1 { continue }
+            let .Some((actual, is_dir)) = lib_by_lower.lookup(ln) else { continue }
+            let full = "$lib_root/$actual"
+            if claimed_lib.contains(std.text.ascii_lower_str(full)) || app_already_has_path(apps[idx], full) { continue }
+            apps[idx].related.push(AppRelatedFile {
+                path: full.clone()
+                is_dir
+                bytes: measure_path_bytes(full, d)
+                role: .SettingsAndData
+                confidence: .NameOnly
+                reason: "Carpeta en tu Biblioteca que coincide con esta app — revísalo antes de marcar"
+            })
+        }
+    }
+}
+
+/// Busca datos propios de apps en la raíz de `$home` (p. ej. `~/Parallels`, `~/VirtualBox VMs`,
+/// `~/.docker`, `~/.vscode`) y en directorios XDG (`~/.config`, `~/.local/share`, `~/.cache`).
+/// Todo se propone desmarcado («por revisar») para no borrar nunca datos personales sin permiso.
+priv fn match_home_and_xdg_dirs(roots: DiscoveryRoots, own: Ownership, mut apps: Vec<InstalledApp>, d: Option<view Disk>) needs { std.sys.Fs, std.os.Libc } {
+    let home = roots.home.clone()
+    if home == "" { return }
+    let (name_counts, dup_names) = build_name_maps(apps, own)
+    let claimed = collect_claimed_paths(apps)
+
+    // 1. Raíz de `$home`: solo entradas no estándar y sin seguir enlaces.
+    let home_entries = try { std.sys.Fs.list(home)? } catch { std.sys.IoError { .. } => [] }
+    let home_by_lower: std.Map<str, (str, bool)> = std.Map.new()
+    for e in home_entries {
+        if e.name == "" || e.kind == .Symlink { continue }
+        let low = std.text.ascii_lower_str(e.name)
+        if is_protected_home_entry(low) { continue }
+        home_by_lower.insert(low, (e.name.clone(), e.kind == .Dir))
+    }
+    for idx in 0..apps.len() {
+        if !apps[idx].can_have_related() { continue }
+        for ln in candidate_names(apps[idx], own) {
+            if is_generic_app_name(ln) || dup_names.contains(ln) || (name_counts.get(ln) ?? 0) != 1 { continue }
+            let patterns: Vec<(str, str)> = [
+                (ln.clone(), "Carpeta en tu carpeta personal — revísala antes de marcar")
+                (".$ln", "Carpeta o archivo oculto en tu carpeta personal — revísalo antes de marcar")
+                ("$ln vms", "Máquinas virtuales en tu carpeta personal — revísalo antes de marcar")
+                ("applications ($ln)", "Accesos directos creados por esta app en tu carpeta personal — revísalo antes de marcar")
+            ]
+            for (pat, why) in patterns {
+                let .Some((actual, is_dir)) = home_by_lower.lookup(pat) else { continue }
+                let full = "$home/$actual"
                 if claimed.contains(std.text.ascii_lower_str(full)) || app_already_has_path(apps[idx], full) { continue }
-                let repeated = (name_counts.get(ln) ?? 0) > 1
+                if probe_path(full) != .Present { continue }
+                apps[idx].related.push(AppRelatedFile {
+                    path: full.clone()
+                    is_dir
+                    bytes: measure_path_bytes(full, d)
+                    role: .SettingsAndData
+                    confidence: .NameOnly
+                    reason: why.clone()
+                })
+            }
+        }
+    }
+
+    // 2. Directorios XDG (`~/.config`, `~/.local/share`, `~/.cache`).
+    let xdg_dirs: Vec<(str, AppItemRole, str)> = [
+        ("$home/.config", .SettingsAndData, "Configuración de la app en ~/.config — revísalo antes de marcar")
+        ("$home/.local/share", .SettingsAndData, "Datos de la app en ~/.local/share — revísalo antes de marcar")
+        ("$home/.cache", .Cache, "Caché de la app en ~/.cache — revísalo antes de marcar")
+    ]
+    for (xdir, role, why) in xdg_dirs {
+        let entries = try { std.sys.Fs.list(xdir)? } catch { std.sys.IoError { .. } => [] }
+        if entries.is_empty() { continue }
+        let by_lower: std.Map<str, (str, bool)> = std.Map.new()
+        for e in entries {
+            if e.name == "" || e.name.starts_with(".") || e.kind == .Symlink { continue }
+            let low = std.text.ascii_lower_str(e.name)
+            if low == "macsweep" { continue }
+            by_lower.insert(low, (e.name.clone(), e.kind == .Dir))
+            // También comprobar coincidencia directa por bundle ID.
+            let full = "$xdir/${e.name}"
+            if claimed.contains(std.text.ascii_lower_str(full)) { continue }
+            if own.resolve(e.name, apps) is .Some((app_idx, _)) {
+                if !app_already_has_path(apps[app_idx], full) && probe_path(full) == .Present {
+                    apps[app_idx].related.push(AppRelatedFile {
+                        path: full.clone()
+                        is_dir: e.kind == .Dir
+                        bytes: measure_path_bytes(full, d)
+                        role
+                        confidence: .BundleIdExact
+                        reason: why.clone()
+                    })
+                }
+            }
+        }
+        let claimed_xdg = collect_claimed_paths(apps)
+        for idx in 0..apps.len() {
+            if !apps[idx].can_have_related() { continue }
+            for ln in candidate_names(apps[idx], own) {
+                if is_generic_app_name(ln) || dup_names.contains(ln) || (name_counts.get(ln) ?? 0) != 1 { continue }
+                let .Some((actual, is_dir)) = by_lower.lookup(ln) else { continue }
+                let full = "$xdir/$actual"
+                if claimed_xdg.contains(std.text.ascii_lower_str(full)) || app_already_has_path(apps[idx], full) { continue }
+                if probe_path(full) != .Present { continue }
                 apps[idx].related.push(AppRelatedFile {
                     path: full.clone()
                     is_dir
                     bytes: measure_path_bytes(full, d)
                     role
                     confidence: .NameOnly
-                    reason: if repeated { "Otra app instalada tiene el mismo nombre: puede ser suya — revísalo" } else { "Coincide solo por nombre — revísalo antes de marcar" }
+                    reason: why.clone()
                 })
             }
         }

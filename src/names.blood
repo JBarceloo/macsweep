@@ -131,7 +131,9 @@ pub fn cache_title(current: str, path: str, app_names: std.Map<str, str>) -> str
 /// Qué es un resto de una app, sin identificadores: «Caché», «Preferencias»…
 pub fn item_kind(path: str) -> str {
     if std.text.ascii_lower_str(path).ends_with(".app") { return "Aplicación" }
-    let folder = last_component(parent_of(path))
+    let parent = parent_of(path)
+    let folder = last_component(parent)
+    let entry = last_component(path)
     match folder {
         "Caches" => "Caché"
         "Logs" => "Registros"
@@ -146,9 +148,21 @@ pub fn item_kind(path: str) -> str {
         "HTTPStorages" => "Datos de conexión"
         "Cookies" => "Cookies"
         "WebKit" => "Datos web"
+        "Internet Plug-Ins" => "Complemento web"
+        "PreferencePanes" => "Panel de ajustes"
+        "QuickLook" => "Vista rápida"
+        "Services" => "Servicio"
+        "Spotlight" => "Índice de Spotlight"
+        "Contextual Menu Items" => "Menú contextual"
+        "Input Methods" => "Método de entrada"
+        ".config" => "Configuración: $entry"
+        ".cache" => "Caché: $entry"
+        "share" => if parent.ends_with("/.local/share") { "Datos locales: $entry" } else { entry }
+        "Library" => "En Biblioteca: $entry"
         _ => if path.contains("/Library/Caches/") { "Caché" }
             else if path.contains("/Library/Application Support/") { "Datos de la app" }
-            else { last_component(path) }
+            else if parent_of(parent) == "/Users" { "En Inicio: $entry" }
+            else { entry }
     }
 }
 
