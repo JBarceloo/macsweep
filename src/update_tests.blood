@@ -444,13 +444,46 @@ test "sin configuracion el boton no pide ningun trabajo" {
     assert st.pending_jobs.is_empty()
 }
 
-test "nada se comprueba solo: abrir el panel no pide trabajos" {
+test "abrir el panel no pide trabajos" {
     let st = idle_state()
     st.handle_msg(.OpenUpdates)
     assert st.pending_jobs.is_empty()
     st.handle_msg(.CheckForUpdates)
     assert st.update is .Checking
     assert st.pending_jobs.len() == 1
+}
+
+test "al abrir la app se comprueba en silencio solo si hay configuracion" {
+    let st = idle_state()
+    st.check_on_launch()
+    assert st.pending_jobs.len() == 1
+    assert st.update is .Idle
+    let unset = idle_state()
+    unset.build = AppBuild { path: "/Applications/MacSweep.app", version: "1.0.0" }
+    unset.check_on_launch()
+    assert unset.pending_jobs.is_empty()
+}
+
+test "el aviso solo se enciende con una version nueva de verdad" {
+    let st = idle_state()
+    assert st.offer is .None
+    st.apply_done(.UpdateFound(.None))
+    assert st.offer is .None
+    st.apply_done(.UpdateFound(.Some(offered())))
+    assert st.offer is .Some(_)
+    assert !st.update_open
+    // Abrir el panel enseña la versión encontrada, y cerrarlo no apaga el aviso.
+    st.handle_msg(.OpenUpdates)
+    assert st.update is .Available(_)
+    st.handle_msg(.StartUpdate)
+    st.handle_msg(.CloseUpdates)
+    assert st.offer is .Some(_)
+    st.handle_msg(.OpenUpdates)
+    assert st.update is .Available(_)
+    // Si al volver a buscar ya no hay nada más nuevo, se apaga.
+    st.handle_msg(.CheckForUpdates)
+    st.apply_done(.UpdateChecked { manifest: .None, problem: .None })
+    assert st.offer is .None
 }
 
 test "con un analisis o una limpieza en curso no se actualiza" {

@@ -90,6 +90,7 @@ priv fn update_worker(
     jobs: std.sync.Channel<Job>,
     results: std.sync.Channel<Done>,
     active: std.sync.Atomic<u64>,
+    alive: std.sync.Atomic<u64>,
     build: AppBuild,
 ) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, MacOs, Updater } {
     let machine = read_machine()
@@ -98,11 +99,20 @@ priv fn update_worker(
         match move job {
             .CheckUpdate => {
                 let done: Done = try {
-                    .UpdateChecked { manifest: check_for_update(build, machine)?, problem: .None }
+                    .UpdateChecked { manifest: check_for_update_while(build, machine, alive)?, problem: .None }
                 } catch {
                     UpdateFailed { problem } => .UpdateChecked { manifest: .None, problem: .Some(problem) }
                 }
                 let _ = results.try_send(move done)
+            }
+            .CheckUpdateQuietly => {
+                // Sin red o con un servidor roto no se molesta a nadie: se puede buscar a mano.
+                let found: Option<Done> = try {
+                    .Some(.UpdateFound(check_for_update_while(build, machine, alive)?))
+                } catch {
+                    UpdateFailed { .. } => .None
+                }
+                if move found is .Some(done) { let _ = results.try_send(move done) }
             }
             .DownloadUpdate { gen, manifest } => {
                 let done: Done = try {
@@ -515,7 +525,7 @@ priv fn desktop_worker(
                 let _ = results.try_send(.HistoryLoaded { items: (move loaded).unwrap_or([]), failed })
             }
             .StartScan { .. } | .CancelScan => {}
-            .CheckUpdate | .DownloadUpdate { .. } | .CancelUpdate | .InstallUpdate(_) | .DiscardUpdate(_) => {}
+            .CheckUpdate | .CheckUpdateQuietly | .DownloadUpdate { .. } | .CancelUpdate | .InstallUpdate(_) | .DiscardUpdate(_) => {}
         }
         continue()
     }
@@ -536,9 +546,11 @@ priv fn run_gui() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sy
     let update_jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
     defer (move update_jobs).release()
     let active_update = std.sync.Atomic.new(0u64)
+    let checks_alive = std.sync.Atomic.new(1u64)
 
     let state = move initial
     state.build = AppBuild { path: build.path.clone(), version: build.version.clone(), config: build.config.clone() }
+    state.check_on_launch()
     for j in std.mem.replace(mut state.pending_jobs, []) {
         let owned = j.clone()
         dispatch_job(move owned, desktop_jobs, scan_cmds, active_gen, update_jobs, active_update)
@@ -547,7 +559,7 @@ priv fn run_gui() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sy
     scope {
         let w_desktop = fork { desktop_worker(desktop_jobs, results, home) }
         let w_scan = fork { scan_worker(scan_cmds, results, active_gen) }
-        let w_update = fork { update_worker(update_jobs, results, active_update, build) }
+        let w_update = fork { update_worker(update_jobs, results, active_update, checks_alive, build) }
         {
             let runner = ui.app.Runner.open<WinId, Msg>()
             defer runner.close()
@@ -609,6 +621,7 @@ priv fn run_gui() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sy
         // La ventana ya está cerrada (`runner.close()` ejecutado) antes de esperar a los workers (M2).
         active_gen.store(0, .Release)
         active_update.store(0, .Release)
+        checks_alive.store(0, .Release)
         // Una descarga lista que no se llegó a instalar no se deja en el disco.
         if state.update is .Ready(p) {
             let owned = p.clone()
@@ -649,6 +662,9 @@ priv fn dispatch_job(
         }
         .CheckUpdate => {
             let _ = update_jobs.try_send(.CheckUpdate)
+        }
+        .CheckUpdateQuietly => {
+            let _ = update_jobs.try_send(.CheckUpdateQuietly)
         }
         .InstallUpdate(p) => {
             let _ = update_jobs.try_send(.InstallUpdate(move p))

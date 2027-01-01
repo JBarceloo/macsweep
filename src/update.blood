@@ -382,13 +382,17 @@ pub fn check_supported(manifest: Manifest, machine: Machine) fails { UpdateFaile
 
 /// `.None`: ya está al día. Una versión igual o anterior nunca se ofrece.
 pub fn check_for_update(build: AppBuild, machine: Machine) -> Option<Manifest> needs { Updater, std.sys.Fs, std.tasks.Tasks } fails { UpdateFailed } {
+    check_for_update_while(build, machine, std.sync.Atomic.new(1u64))?
+}
+
+/// Igual, pero se abandona en cuanto `alive` pasa a 0: al cerrar la app no se espera a la red.
+pub fn check_for_update_while(build: AppBuild, machine: Machine, alive: std.sync.Atomic<u64>) -> Option<Manifest> needs { Updater, std.sys.Fs, std.tasks.Tasks } fails { UpdateFailed } {
     let .Some(config) = build.config else { fail UpdateFailed { problem: .NotConfigured } }
     // En el volumen de arranque: buscar también funciona si la app está en un disco de solo lectura.
     let staging = make_staging("/private/tmp")?
     defer remove_staging(staging)
-    let active = std.sync.Atomic.new(1u64)
-    download(config, "latest.json", "$staging/latest.json", MAX_MANIFEST, 40, active, 1, |_n: u64| -> () {})?
-    download(config, "latest.json.sig", "$staging/latest.json.sig", MAX_SIGNATURE, 40, active, 1, |_n: u64| -> () {})?
+    download(config, "latest.json", "$staging/latest.json", MAX_MANIFEST, 40, alive, 1, |_n: u64| -> () {})?
+    download(config, "latest.json.sig", "$staging/latest.json.sig", MAX_SIGNATURE, 40, alive, 1, |_n: u64| -> () {})?
     let data = read_small("$staging/latest.json", MAX_MANIFEST)?
     let signature = read_small("$staging/latest.json.sig", MAX_SIGNATURE)?
     let manifest = read_manifest(data, signature, config.public_key)?

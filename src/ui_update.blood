@@ -1,21 +1,40 @@
 /// Versión en la barra lateral y panel «Actualizar MacSweep».
 namespace macsweep
 
+/// «Versión X» abre el panel; el icono con el punto solo aparece si hay una versión más nueva.
 pub fn draw_version_footer(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
-    v.row("version_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+    v.row("version_row", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
         v.col("version_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-            v.text("version_lbl", version_label(s.build.version), text_style(mut v, 11.0, FONT_BODY, pal.subtle))
+            let st = v.style(ui.Style {
+                font: ui.Font.aligned(11.0, FONT_BODY, .Center)
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(tones(s.theme).hover)
+                color: .Some(pal.subtle)
+                radius: 6.0
+                pad: ui.Insets.xy(4.0, 2.0)
+            })
+            let label = version_label(s.build.version)
+            v.button_box("version_lbl", label, .Hug, .Fixed(22.0), st, .OpenUpdates)
+            v.describe_label("$label. Buscar actualizaciones")
         }
-        let st = v.style(ui.Style {
-            font: ui.Font.aligned(11.0, FONT_MEDIUM, .Center)
-            bg: .Some(ui.Color.clear())
-            hover_bg: .Some(tones(s.theme).hover)
-            color: .Some(pal.accent)
-            radius: 6.0
-            pad: ui.Insets.xy(6.0, 2.0)
-        })
-        v.button_box("version_update", "Actualizar", .Hug, .Fixed(22.0), st, .OpenUpdates)
-        v.describe_label("Actualizar MacSweep")
+        if s.offer is .Some(m) { draw_update_badge(m.version, s.theme, mut v) }
+    }
+}
+
+priv fn draw_update_badge(version: str, theme: ui.tokens.Theme, mut v: ui.View<Msg>) {
+    let pal = palette(theme)
+    let t = tones(theme)
+    let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.pill_bg), radius: 8.0 })
+    v.stack("version_update", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), style: hit }) { mut v =>
+        v.on_click(.OpenUpdates)
+        v.describe_label("Hay una versión nueva, la $version. Actualizar")
+        v.system_symbol("s", "arrow.triangle.2.circlepath", 28.0, 13.0, 2, .Color { color: pal.text })
+        v.decorative()
+        v.col("dot_place", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .End, pad: ui.Insets { left: 0.0, top: 3.0, right: 2.0, bottom: 0.0, specified: true } }) { mut v =>
+            // Un aro del color de la barra separa el punto de las flechas.
+            let dot = v.style(ui.Style { bg: .Some(hex(if theme is .Dark { 0xff6961u32 } else { 0xe5484du32 })), border_w: 1.5, border: .Some(t.sidebar), corners: .Capsule })
+            v.col("dot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: dot }) { mut _v => }
+        }
     }
 }
 
@@ -57,7 +76,7 @@ priv fn draw_update_body(s: AppState, pal: ui.Theme, mut v: ui.View<Msg>) {
     match s.update {
         .Idle => {
             line(mut v, "up_title", version_label(s.build.version), 14.0, FONT_SEMIBOLD, pal.text)
-            line(mut v, "up_text", "MacSweep solo se conecta a internet para esto cuando pulsas el botón.", 13.0, FONT_BODY, pal.muted)
+            line(mut v, "up_text", "MacSweep solo se conecta a internet para esto: al abrirse y cuando pulsas el botón.", 13.0, FONT_BODY, pal.muted)
             actions(mut v, s, .Some(("Buscar actualizaciones", .CheckForUpdates, true)), "Cerrar")
         }
         .Checking => {

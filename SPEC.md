@@ -238,7 +238,8 @@ A diferencia de `leech/bulk.blood` (que bloquea `library`, `applications`, `.app
 - **Autenticidad:** firma ECDSA P-256/SHA-256 sobre los bytes exactos del manifiesto, comprobada antes de interpretarlo. El zip debe coincidir en tamaño y SHA-256. Solo versiones estrictamente más nuevas y compatibles con el procesador y el macOS. Descargas con tope de tamaño y de tiempo. `file:` y bucle local solo con una clave del Info.plist que el empaquetado nunca escribe (pruebas).
 - **Instalación:** `ditto` a una carpeta temporal del mismo volumen; el paquete debe ser solo `MacSweep.app`, con su identificador y versión, firma válida, código para este Mac y sin enlaces hacia fuera. Se intercambia con `renamex_np(RENAME_SWAP)`, se vuelve a validar y se deshace si falla. En volúmenes sin intercambio atómico (HFS+) se usan dos renombrados con vuelta atrás, con un instante sin app en la ruta. La versión anterior va a la Papelera. Un proceso de la app nueva espera a que termine la anterior y la abre con `open`, sin intérprete de órdenes.
 - **Permisos:** si el paquete nuevo no cumple el requisito designado del instalado (firma ad-hoc), se avisa antes de instalar.
-- **Red:** solo al pulsar el botón. No hay comprobaciones automáticas.
+- **Red:** una comprobación silenciosa al abrir la app y las que pida la persona. Si falla, no se dice nada. Nada se descarga ni se instala sin pulsar «Actualizar».
+- **Aviso:** un icono de flechas con un punto rojo junto a la versión, solo cuando hay una más nueva y compatible. Sin ella, «Versión X» abre el panel.
 - **Límites conocidos:** quien tenga la clave privada puede publicar código; no hay revocación ni rotación de clave. Un servidor malicioso puede ocultar que hay una versión nueva, pero no instalar otra cosa ni una antigua.
 
 ---
@@ -300,5 +301,5 @@ Solo se marca lo comprobado. «En vivo» = falta probarlo en la app abierta sobr
 4. **Modo por defecto del Desinstalador:** **`Eliminar todo`** por defecto, con la alternativa **`Conservar mis ajustes y datos`** siempre visible a un clic y confirmación explícita (*"¿Seguro que quieres eliminar…?"*) antes de mover nada.
 5. **Apps propiedad de `root` en `/Applications`:** flujo automático mediante **Finder (Apple Events)** tras la confirmación del usuario, que dispara el diálogo nativo de Touch ID / contraseña de macOS y envía la app directo a la Papelera del usuario (validado en Fase 0, con respaldo *"Mostrar en Finder"* si se rechaza Automatización o hay flag `schg`/desinstalador oficial).
 6. **Uso y distribución (uso personal en 2 Macs):** firma local estable (certificado autofirmado en Llavero para no perder *Acceso total al disco* al recompilar en este Mac) y empaquetado `.app`/`.zip` sencillo para compartir con la segunda persona (con instrucción simple de desbloqueo de Gatekeeper, igual que `leech`, sin requerir cuenta de pago Apple Developer ID).
-7. **Actualizaciones:** botón manual con publicación estática firmada (no Sparkle ni `transfusion`, que exigen Homebrew o Developer ID).
+7. **Actualizaciones:** aviso al abrir e instalación a petición, con publicación estática firmada (no Sparkle ni `transfusion`, que exigen Homebrew o Developer ID).
 8. **Sin confirmación al mover archivos y cachés:** el diálogo se sustituye por **Deshacer**. Desinstalar sigue confirmando.

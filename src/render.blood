@@ -357,6 +357,10 @@ pub fn scenes(theme: ui.tokens.Theme) -> Vec<(str, AppState)> {
         st.update = update.clone()
         out.push((name.clone(), move st))
     }
+    let offered = base_state(theme)
+    offered.build = sample_build()
+    offered.offer = .Some(sample_manifest())
+    out.push(("resumen-aviso-actualizacion", move offered))
     let unset = base_state(theme)
     unset.build = AppBuild { path: "/Applications/MacSweep.app", version: "0.1.0" }
     unset.update_open = true

@@ -42,7 +42,7 @@ En lugar de cajas negras o limpiezas agresivas, desglosa el volumen APFS en cate
 - **Desinstalador completo:** detecta cada app junto a sus agentes de arranque, cachés, preferencias y datos asociados. Puedes elegir **Eliminar todo** o **Conservar mis ajustes y datos**, siempre con confirmación previa.
 - **Historial y restauración:** registro local de todo lo enviado a la Papelera con MacSweep, estado en tiempo real (en la Papelera, liberado o restaurado) y restauración en un clic mientras siga en la Papelera.
 - **Modo claro y modo oscuro:** sigue automáticamente la apariencia de macOS.
-- **Actualizador integrado y firmado:** comprueba, verifica criptográficamente e instala nuevas versiones solo cuando tú pulsas **Actualizar**.
+- **Actualizador integrado y firmado:** al abrirse mira si hay una versión nueva y, solo si la hay, enseña un aviso junto al número de versión. Nada se instala hasta que tú lo pides.
 
 ---
 
@@ -84,7 +84,7 @@ En lugar de cajas negras o limpiezas agresivas, desglosa el volumen APFS en cate
 - **Nunca borra definitivamente:** todo pasa primero por la Papelera de macOS. El espacio solo se libera cuando tú decides vaciarla.
 - **Deshacer sin sobrescribir:** al restaurar un elemento, MacSweep comprueba su identidad en disco (`dev`/`ino`) y usa `renamex_np` con `RENAME_EXCL` para no pisar jamás ningún archivo nuevo.
 - **Respetuoso con iCloud:** desactiva a nivel de kernel la materialización de archivos *dataless* (`IOPOL_MATERIALIZE_DATALESS_FILES_OFF`), por lo que escanear el disco nunca descarga archivos desde iCloud. *(Nota: si sincronizas Escritorio y Documentos con iCloud, lo que muevas de ahí a la Papelera también se quitará de tus otros dispositivos.)*
-- **100 % local:** sin telemetría ni conexiones en segundo plano. Solo se conecta a internet cuando pulsas **Actualizar**.
+- **100 % local:** sin telemetría. Solo se conecta a internet para las actualizaciones: una comprobación al abrirse y cuando tú la pides.
 - **Actualizaciones verificadas:** cada publicación se valida con firma ECDSA y suma SHA-256 antes de sustituir la app (dejando la copia anterior en la Papelera).
 
 ---
@@ -104,7 +104,7 @@ Abre **Terminal** y ejecuta:
 curl -fsSL https://github.com/JBarceloo/macsweep/raw/main/install | sh
 ```
 
-El script [install](install) descarga la última versión publicada, verifica su firma, instala `MacSweep.app` en `/Applications` y la abre directamente (evitando el paso manual de Gatekeeper). Después, usa el botón **Actualizar** dentro de la app.
+El script [install](install) descarga la última versión publicada, verifica su firma, instala `MacSweep.app` en `/Applications` y la abre directamente (evitando el paso manual de Gatekeeper). Después, cuando haya una versión nueva aparecerá el aviso de actualización junto al número de versión.
 
 ### Opción 2: Descarga manual
 

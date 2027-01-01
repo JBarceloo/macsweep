@@ -147,6 +147,8 @@ pub enum Job {
     CloseApp(InstalledApp)
     LoadHistory
     CheckUpdate
+    /// La comprobación al abrir la app: no enseña nada salvo que haya una versión nueva.
+    CheckUpdateQuietly
     DownloadUpdate { gen: u64, manifest: Manifest }
     CancelUpdate
     InstallUpdate(PreparedUpdate)
@@ -187,6 +189,8 @@ pub enum Done {
     AppCloseResult { path: str, message: str }
     Notice(str)
     UpdateChecked { manifest: Option<Manifest>, problem: Option<UpdateProblem> }
+    /// Resultado de la comprobación silenciosa; si falla no llega nada.
+    UpdateFound(Option<Manifest>)
     UpdateProgress { gen: u64, received: u64 }
     UpdatePrepared { gen: u64, prepared: Option<PreparedUpdate>, problem: Option<UpdateProblem> }
     UpdateInstalled { problem: Option<UpdateProblem>, relaunching: bool }
@@ -405,6 +409,8 @@ pub struct AppState {
     // Actualizaciones
     pub build: AppBuild = AppBuild {}
     pub update: UpdateUi = .Idle
+    /// La versión más nueva que se ha encontrado: es lo que enciende el aviso de la barra lateral.
+    pub offer: Option<Manifest> = .None
     pub update_open: bool = false
     pub update_gen: u64 = 0
     /// La versión nueva ya está instalada y en espera de reabrirse.
@@ -934,11 +940,18 @@ pub fn AppState.apply_done(mut s: AppState, move done: Done) {
             if !(s.update is .Checking) { return }
             s.update = match move problem {
                 .Some(p) => .Failed(p.message())
-                .None => match move manifest {
-                    .Some(m) => .Available(move m)
-                    .None => .UpToDate
+                .None => {
+                    s.offer = manifest.clone()
+                    match move manifest {
+                        .Some(m) => .Available(move m)
+                        .None => .UpToDate
+                    }
                 }
             }
+        }
+        .UpdateFound(found) => {
+            s.offer = move found
+            if s.update_open && s.update is .Idle { s.show_offer() }
         }
         .UpdateProgress { gen, received } => {
             if gen != s.update_gen { return }
@@ -967,9 +980,11 @@ pub fn AppState.apply_done(mut s: AppState, move done: Done) {
                 s.update = .Failed(p.message())
                 if s.pending_rescan { s.trigger_scan() }
             } else if relaunching {
+                s.offer = .None
                 s.update = .Installed("MacSweep se está volviendo a abrir…")
                 s.quit_requested = true
             } else {
+                s.offer = .None
                 s.update = .Installed("Cierra MacSweep y vuelve a abrirlo para usar la versión nueva.")
             }
         }
@@ -1273,6 +1288,7 @@ pub fn AppState.handle_msg(mut s: AppState, move msg: Msg) {
             s.update_open = true
             // Un resultado antiguo no se presenta como actual.
             if s.update is .UpToDate || s.update is .Failed(_) { s.update = .Idle }
+            if s.update is .Idle { s.show_offer() }
         }
         .CloseUpdates => s.close_updates()
         .CheckForUpdates => {
@@ -1313,6 +1329,15 @@ pub fn AppState.update_block(s: AppState) -> str {
     }
     if s.closing_app != "" { return "Espera a que termine de cerrarse la otra app." }
     ""
+}
+
+priv fn AppState.show_offer(mut s: AppState) {
+    if s.offer is .Some(m) { s.update = .Available(m.clone()) }
+}
+
+/// Se llama una vez al abrir la ventana. Sin configuración no hay ni una conexión.
+pub fn AppState.check_on_launch(mut s: AppState) {
+    if s.build.config is .Some(_) { s.pending_jobs.push(.CheckUpdateQuietly) }
 }
 
 priv fn AppState.install(mut s: AppState, move p: PreparedUpdate) {
