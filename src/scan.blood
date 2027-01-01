@@ -25,6 +25,13 @@ priv const EPERM_MAC: i32 = 1
 priv const ENOENT_MAC: i32 = 2
 priv const EACCES_MAC: i32 = 13
 priv const ENOTDIR_MAC: i32 = 20
+priv const EINVAL_MAC: i32 = 22
+priv const ERANGE_MAC: i32 = 34
+priv const ENOTSUP_MAC: i32 = 45
+
+/// Atributos extendidos de clones APFS (`ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_CLONE_REFCNT`).
+/// `ATTR_CMNEXT_CLONE_REFCNT` (0x1000) llegó en macOS 14; en macOS 13 XNU lo rechaza con ERANGE/EINVAL.
+priv const BULK_MORE_CLONES: u32 = 0x1100
 
 /// Atributos pedidos a `getattrlistbulk(2)` por cada entrada de carpeta (`<sys/attr.h>`).
 @repr(C) @derive(Copy)
@@ -38,12 +45,13 @@ priv struct BulkWant {
     dir: u32 = 0x4
     /// Link count and allocated size.
     file: u32 = 0x5
-    /// Clone ID and clone count.
-    more: u32 = 0x1100
+    /// Clone ID and clone count (0 en macOS 13 o volúmenes sin soporte).
+    more: u32 = BULK_MORE_CLONES
 }
 
-/// No seguir enlaces simbólicos y habilitar `BulkWant.more`.
-priv const BULK_OPTIONS: u64 = 0x21
+/// No seguir enlaces simbólicos (`FSOPT_NOFOLLOW`), con o sin `FSOPT_ATTR_CMN_EXTENDED`.
+priv const BULK_OPTIONS_BASIC: u64 = 0x01
+priv const BULK_OPTIONS_EXTENDED: u64 = 0x21
 
 pub shareable extern service BulkFs {
     priv fn read_some(fd: i32, mut want: BulkWant, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"
@@ -200,6 +208,8 @@ pub struct Scan {
     priv next_id: std.sync.Atomic<u32>
     priv idle: std.sync.Atomic<u32>
     priv stop: std.sync.Atomic<bool>
+    /// Máscara `forkattr` (`ATTR_CMNEXT_*`) activa; baja a 0 automáticamente si el kernel no la admite (macOS 13).
+    priv bulk_more: std.sync.Atomic<u32>
     /// En modo parcial (sin Acceso total al disco), omitimos carpetas TCC conocidas
     /// que pueden disparar diálogos en cascada o bloquear el listado.
     pub partial_mode: bool = false
@@ -214,6 +224,7 @@ pub fn Scan.new(home: str, partial_mode: bool) -> Scan {
         next_id: std.sync.Atomic.new(1u32)
         idle: std.sync.Atomic.new(0u32)
         stop: std.sync.Atomic.new(false)
+        bulk_more: std.sync.Atomic.new(BULK_MORE_CLONES)
         partial_mode
         home: normalize_home(home)
     }
@@ -360,6 +371,10 @@ priv fn Scan.send(s: Scan, mut out: Batch) {
     let _ = s.found.send(move full)
 }
 
+priv fn is_unsupported_attr_errno(code: i32) -> bool {
+    code == EINVAL_MAC || code == ERANGE_MAC || code == ENOTSUP_MAC
+}
+
 priv fn classify_errno(code: i32, usual: str, mut me: Listed) {
     if code == ENOENT_MAC || code == ENOTDIR_MAC { return }
     if code == EACCES_MAC {
@@ -400,12 +415,28 @@ priv fn Scan.list_dir(s: Scan, job: Work, mut buf: std.bytes.Bytes, mut mine: Ve
         defer std.os.DirFd.close_quiet(move dir)
         loop {
             if s.stop.load(.Acquire) { break }
-            let want = BulkWant {}
-            let n = {
+            let more = s.bulk_more.load(.Acquire)
+            let want = BulkWant { more }
+            let opts = if more != 0 { BULK_OPTIONS_EXTENDED } else { BULK_OPTIONS_BASIC }
+            let retry_basic = false
+            let fatal_errno = false
+            let n = try {
                 let into: [u8] = buf.slice_mut(0, CHUNK)
-                BulkFs.read_some(dir.raw_fd(), mut want, mut into, BULK_OPTIONS)?
+                BulkFs.read_some(dir.raw_fd(), mut want, mut into, opts)?
+            } catch {
+                std.os.Errno { code } => {
+                    if more != 0 && is_unsupported_attr_errno(code) {
+                        s.bulk_more.store(0, .Release)
+                        retry_basic = true
+                    } else {
+                        classify_errno(code, usual, mut me)
+                        fatal_errno = true
+                    }
+                    0i32
+                }
             }
-            if n <= 0 { break }
+            if retry_basic { continue() }
+            if fatal_errno || n <= 0 { break }
             let raw: [u8] = buf.view_of()
             let at: u64 = 0
             for _ in 0..n.to_u64() {

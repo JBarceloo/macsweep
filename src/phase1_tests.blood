@@ -225,6 +225,37 @@ test "Scan real detecta CacheStorage, SQLite, symlinks en ancestros y cancelacio
     }
 }
 
+test "Scan baja automaticamente a modo basico si getattrlistbulk rechaza ATTR_CMNEXT (macOS 13)" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, BulkFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("macsweep-scan-compat")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/Library/Caches/AppCompat/CacheStorage")?
+        std.sys.write_text("$root/Library/Caches/AppCompat/CacheStorage/store.sqlite", "hola macOS 13")?
+
+        let disk = Disk.new(root, 1_700_000_000)
+        let scan = Scan.new(root, false)
+        // Bit ATTR_CMNEXT no soportado por el kernel actual: provoca ERANGE real, como 0x1100 en macOS 13.
+        scan.bulk_more.store(0x2000u32, .Release)
+        defer (move scan).close()
+        scan.run(root)
+        while scan.merge_into(mut disk, 1_000_000_000) {}
+        disk.finish()
+
+        assert scan.bulk_more.load(.Acquire) == 0u32
+        assert disk.scan_errors == 0
+        assert disk.files == 1
+        assert disk.bytes(0) > 0
+        let .Some(app_node) = disk.find_by_usual_path("$root/Library/Caches/AppCompat") else {
+            assert false
+            return
+        }
+        assert (disk.flags(app_node) & FLAG_HAS_CACHE_STORAGE) != 0
+        assert (disk.flags(app_node) & FLAG_HAS_SQLITE) != 0
+        assert disk.dir_ids.contains(app_node)
+    }
+}
+
 test "has_symlink_ancestor detecta symlink real en directorio padre" {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("macsweep-sym")?
