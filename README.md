@@ -1,122 +1,197 @@
+<div align="center">
+
+<img src="packaging/icon.png" alt="MacSweep" width="96" height="96" />
+
 # MacSweep
 
-Aplicación para macOS que explica en qué se va el espacio del disco, incluido lo que Ajustes del Sistema agrupa como «Datos del sistema», y ayuda a recuperarlo sin sustos.
+**Analizador de disco, limpiador seguro y desinstalador nativo para macOS.**  
+Entiende en qué se va cada gigabyte —incluido lo que macOS agrupa como *«Datos del sistema»*— y recupera espacio sin borrar nada de forma definitiva.
 
-## Qué hace
+[![Última versión](https://img.shields.io/github/v/release/JBarceloo/macsweep?label=versi%C3%B3n&color=1B3B6F)](https://github.com/JBarceloo/macsweep/releases/latest)
+[![Plataforma](https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon%20%7C%2013%2B%20Intel-8F4324)](#requisitos)
+[![Binario](https://img.shields.io/badge/binario-Universal%20(arm64%20%2B%20x86__64)-224B3A)](#instalaci%C3%B3n)
+[![Escrito en Blood](https://img.shields.io/badge/escrito%20en-Blood%20%2B%20Objective--C-525760)](https://blood-lang.org)
 
-- **Resumen:** cuánto queda libre, en qué se va el resto y tus archivos más pesados, para marcarlos ahí mismo.
-- **Explorador:** entra en cada categoría y marca los archivos y carpetas que sobran. Lo que no conviene tocar lleva un candado con el motivo.
-- **Limpieza:** cachés y registros, separados entre lo seguro y lo que conviene mirar antes.
-- **Desinstalar:** quita una app junto con sus restos, o conserva tus ajustes y datos. Siempre pregunta antes.
-- **Historial:** lo que MacSweep ha movido a la Papelera y si sigue allí.
-- **Actualizar:** el botón junto al número de versión busca una versión nueva y la instala. Solo se conecta a internet cuando lo pulsas.
+[Características](#-características) · [Capturas](#-capturas) · [Instalación](#-instalación) · [Seguridad](#-seguridad-y-privacidad) · [Compilar](#-desarrollo-y-compilación)
 
-MacSweep nunca borra definitivamente: todo pasa por la Papelera y el espacio se libera cuando la vacías. Lo que marques se reúne en una barra inferior y se mueve con un clic, sin más preguntas, porque **Deshacer** lo devuelve a su sitio mientras siga en la Papelera (hace falta Acceso total al disco). Más tarde, o tras desinstalar una app, abre la Papelera y arrástralo a su carpeta original: la ruta aparece en Historial > «Ver rutas».
+<br />
 
-Si sincronizas Escritorio y Documentos con iCloud, lo que quites de ahí desaparece también de tus otros dispositivos.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/resumen-oscuro.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/resumen.png" />
+  <img alt="MacSweep — Resumen" src="docs/screenshots/resumen.png" width="900" />
+</picture>
 
-## Requisitos
+</div>
 
-- Mac con Apple Silicon y macOS 15 o posterior, o
-- Mac con Intel y macOS 13 (Ventura) o posterior. *Aún sin probar en un Mac Intel real.*
+---
 
-## Cómo compilarlo
+## ¿Qué es MacSweep?
 
-Se compila en un Mac con Apple Silicon y genera una app universal. Hacen falta Blood 0.0.28 (en `~/.blood/bin`) y las herramientas de línea de comandos de Xcode.
+**MacSweep** es una aplicación nativa para macOS diseñada para responder de forma clara y honesta a la pregunta *«¿dónde se ha ido el espacio de mi Mac?»*.
 
-```sh
-sh scripts/package-macos.sh
-```
+En lugar de cajas negras o limpiezas agresivas, desglosa el volumen APFS en categorías comprensibles, te deja inspeccionar carpetas y archivos pesados al instante, separa las cachés regenerables de los datos sensibles y mueve siempre a la **Papelera de macOS** con posibilidad de deshacer.
 
-Genera `dist/MacSweep.app` y `dist/MacSweep.zip`.
+---
 
-Para comprobar el código: `blood check`, `blood lint` y `blood test`.
+## ✨ Características
 
-El icono ya está generado. Si cambias `packaging/icon.svg`, ejecuta `swift packaging/make-icon.swift`.
+- **Resumen del disco:** cuánto espacio libre tienes, cuánto puedes recuperar sin riesgo y una barra segmentada con desglose completo (Aplicaciones, Archivos personales, Datos de apps, Otros usuarios, Sistema y técnicos, Papelera, No identificado y macOS).
+- **Explorador con inspector lateral:** navega por carpetas y archivos ordenados por tamaño, filtra al instante por tamaño o búsqueda en tiempo real y revisa *«¿Qué hay dentro?»* antes de decidir nada. Lo que no conviene tocar lleva candado y explicación.
+- **Limpieza segura en 3 pasos:** muestra de un vistazo qué está *Seleccionado*, qué sigue *En la Papelera* y cuánto has *Liberado* hoy, separando las cachés seguras de lo que conviene revisar.
+- **Desinstalador completo:** detecta cada app junto a sus agentes de arranque, cachés, preferencias y datos asociados. Puedes elegir **Eliminar todo** o **Conservar mis ajustes y datos**, siempre con confirmación previa.
+- **Historial y restauración:** registro local de todo lo enviado a la Papelera con MacSweep, estado en tiempo real (en la Papelera, liberado o restaurado) y restauración en un clic mientras siga en la Papelera.
+- **Modo claro y modo oscuro:** sigue automáticamente la apariencia de macOS.
+- **Actualizador integrado y firmado:** comprueba, verifica criptográficamente e instala nuevas versiones solo cuando tú pulsas **Actualizar**.
 
-## Abrirlo en el segundo Mac
+---
 
-En el otro Mac, abre Terminal y pega:
+## 📸 Capturas
+
+<table>
+  <tr>
+    <td width="50%">
+      <strong>Explorador e inspector lateral</strong><br />
+      <img src="docs/screenshots/explorador.png" alt="Explorador" />
+    </td>
+    <td width="50%">
+      <strong>Limpieza segura en 3 pasos</strong><br />
+      <img src="docs/screenshots/limpieza.png" alt="Limpieza segura" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Desinstalar aplicaciones</strong><br />
+      <img src="docs/screenshots/desinstalar.png" alt="Desinstalar aplicaciones" />
+    </td>
+    <td width="50%">
+      <strong>Historial y restauración</strong><br />
+      <img src="docs/screenshots/historial.png" alt="Historial" />
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>Ver modo oscuro</summary>
+<br />
+<img src="docs/screenshots/resumen-oscuro.png" alt="MacSweep en modo oscuro" width="900" />
+</details>
+
+---
+
+## 🔒 Seguridad y privacidad
+
+- **Nunca borra definitivamente:** todo pasa primero por la Papelera de macOS. El espacio solo se libera cuando tú decides vaciarla.
+- **Deshacer sin sobrescribir:** al restaurar un elemento, MacSweep comprueba su identidad en disco (`dev`/`ino`) y usa `renamex_np` con `RENAME_EXCL` para no pisar jamás ningún archivo nuevo.
+- **Respetuoso con iCloud:** desactiva a nivel de kernel la materialización de archivos *dataless* (`IOPOL_MATERIALIZE_DATALESS_FILES_OFF`), por lo que escanear el disco nunca descarga archivos desde iCloud. *(Nota: si sincronizas Escritorio y Documentos con iCloud, lo que muevas de ahí a la Papelera también se quitará de tus otros dispositivos.)*
+- **100 % local:** sin telemetría ni conexiones en segundo plano. Solo se conecta a internet cuando pulsas **Actualizar**.
+- **Actualizaciones verificadas:** cada publicación se valida con firma ECDSA y suma SHA-256 antes de sustituir la app (dejando la copia anterior en la Papelera).
+
+---
+
+## 📦 Instalación
+
+### Requisitos
+
+- Mac con **Apple Silicon** y **macOS 15** o posterior, o
+- Mac con **Intel** y **macOS 13 (Ventura)** o posterior *(binario universal; pendiente de pruebas en hardware Intel real)*.
+
+### Opción 1: Instalador rápido (recomendado)
+
+Abre **Terminal** y ejecuta:
 
 ```sh
 curl -fsSL https://github.com/JBarceloo/macsweep/raw/main/install | sh
 ```
 
-El script [install](install) descarga la última publicación, comprueba su firma, la instala en Aplicaciones y la abre. Sirve para la primera instalación; después usa el botón **Actualizar**. Así macOS no muestra el aviso de «Abrir igualmente».
+El script [install](install) descarga la última versión publicada, verifica su firma, instala `MacSweep.app` en `/Applications` y la abre directamente (evitando el paso manual de Gatekeeper). Después, usa el botón **Actualizar** dentro de la app.
 
-Si prefieres hacerlo a mano:
+### Opción 2: Descarga manual
 
-1. En el otro Mac, descarga [MacSweep.zip](https://github.com/JBarceloo/macsweep/releases/latest/download/MacSweep.zip) de la última publicación y descomprímelo.
-2. Arrastra `MacSweep.app` a Aplicaciones y ábrela. macOS la bloqueará porque no está certificada por Apple: cierra el aviso sin moverla a la Papelera.
-3. Ve a **Ajustes del Sistema > Privacidad y seguridad**, baja hasta «Seguridad» y pulsa **Abrir igualmente**.
-4. Confirma con tu contraseña o Touch ID. Solo hace falta la primera vez.
+1. Descarga [`MacSweep.zip`](https://github.com/JBarceloo/macsweep/releases/latest/download/MacSweep.zip) desde la [última publicación](https://github.com/JBarceloo/macsweep/releases/latest) y descomprímelo.
+2. Arrastra `MacSweep.app` a **Aplicaciones** y ábrela.
+3. Si macOS muestra un aviso porque no está notarizada por Apple, cierra el aviso (sin moverla a la Papelera), ve a **Ajustes del Sistema › Privacidad y seguridad › Seguridad** y pulsa **Abrir igualmente**.
 
-Hazlo únicamente con una copia que hayas compilado tú o que venga de alguien de confianza.
+### Dar «Acceso total al disco»
 
-## Dar Acceso total al disco
+Sin este permiso MacSweep puede hacer un análisis parcial, pero no podrá leer carpetas protegidas ni ofrecer «Eliminar todo» ni «Deshacer».
 
-Sin este permiso MacSweep hace un análisis parcial y «Eliminar todo» no está disponible.
+1. Abre **Ajustes del Sistema › Privacidad y seguridad › Acceso total al disco** (puedes abrirlo desde el botón *Dar acceso completo* de la app).
+2. Activa **MacSweep** (o pulsa **+** y selecciona `MacSweep.app`).
+3. Cierra MacSweep, vuelve a abrirlo y pulsa **Reescanear**.
 
-1. Abre **Ajustes del Sistema > Privacidad y seguridad > Acceso total al disco** (el botón «Dar acceso completo» de la app te lleva allí).
-2. Activa MacSweep. Si no aparece, pulsa **+** y elige `MacSweep.app`.
-3. Cierra MacSweep, vuelve a abrirlo y analiza de nuevo.
+> La primera vez que desinstales una app propiedad de `root`, macOS pedirá permiso para controlar Finder y tu contraseña o Touch ID.
 
-La primera vez que desinstales una app protegida, macOS también pedirá permiso para controlar Finder y tu contraseña.
+---
 
-## Opcional: conservar el permiso al recompilar
+## 🛠 Desarrollo y compilación
 
-Sin certificado, el script usa una firma provisional que cambia en cada compilación, así que macOS puede olvidar el Acceso total al disco. Para evitarlo, crea una sola vez un certificado propio en el Mac donde compilas:
+### Prerrequisitos
 
-1. Abre **Acceso a Llaveros** (búscalo con Spotlight).
-2. Menú **Acceso a Llaveros > Asistente para Certificados > Crear un certificado…**
-3. Nombre: `MacSweep Local Dev`. Tipo de identidad: **Raíz autofirmada**. Tipo de certificado: **Firma de código**. Pulsa **Crear**.
-4. Haz doble clic en el certificado, despliega **Confiar** y en **Firma de código** elige **Confiar siempre**.
-5. Comprueba que aparece con `security find-identity -v -p codesigning` y vuelve a ejecutar `sh scripts/package-macos.sh`. La primera vez, macOS puede pedirte permiso para usar la clave.
+- [Blood](https://blood-lang.org) `0.0.28` instalado en `~/.blood/bin`
+- Herramientas de línea de comandos de Xcode (`xcode-select --install`)
 
-Después de cambiar de firma, quita MacSweep de la lista de Acceso total al disco y añádelo de nuevo.
+### Comandos habituales
 
-Este certificado no evita el paso de «Abrir igualmente» en el segundo Mac.
+```sh
+# Comprobar tipos y propiedad
+blood check
 
-## Publicar una actualización
+# Reglas de estilo y seguridad
+blood lint
 
-Con esto, después de compilar en un Mac, en el otro basta con pulsar **Actualizar**.
+# Ejecutar toda la batería de pruebas
+blood test
 
-### Preparación (una sola vez, en el Mac donde compilas)
+# Ejecutar la app en desarrollo
+blood run
 
-1. **Recomendado, antes que nada:** crea el certificado `MacSweep Local Dev` (sección anterior). Sin él, cada actualización obliga a volver a dar el Acceso total al disco.
-2. Usa un repositorio **público** de GitHub: las descargas sin iniciar sesión solo funcionan así. Este repositorio ya trae su `packaging/update.conf`; si haces tu propia copia, ejecuta el paso siguiente con tu repositorio para que la app se actualice desde él y con tu clave.
-3. Ejecuta, con tu usuario y repositorio:
+# Renderizar todas las vistas sin ventana (claro y oscuro) para revisión visual
+blood run -- --render ./renders
 
-   ```sh
-   sh scripts/setup-updates.sh https://github.com/USUARIO/REPO/releases/latest/download
-   ```
+# Compilar app universal (.app + .zip) en dist/
+sh scripts/package-macos.sh
+```
 
-   Crea la clave privada en `~/.config/macsweep/update-key.pem` y escribe `packaging/update.conf`. **Guarda una copia de la clave y no la subas nunca.** Si se pierde, hay que crear otra e instalar a mano una vez más en cada Mac.
-4. Compila con `sh scripts/package-macos.sh` e **instala a mano esa copia en los dos Mac** (en Aplicaciones). Una copia anterior a esto no sabe actualizarse.
+Si modificas `packaging/icon.png`, regenera el icono con:
 
-### Cada versión nueva
+```sh
+swift packaging/make-icon.swift
+```
 
-1. Opcional: escribe las novedades en un archivo de texto, por ejemplo `novedades.txt`.
-2. Ejecuta `sh scripts/release.sh 0.2.0 novedades.txt` (un número mayor que el anterior). No sube nada.
-3. Publica los tres archivos de `dist/release/`, con [GitHub CLI](https://cli.github.com):
+<details>
+<summary>Opcional: conservar el permiso de Acceso total al disco al recompilar</summary>
 
-   ```sh
-   gh release create v0.2.0 dist/release/MacSweep.zip dist/release/latest.json dist/release/latest.json.sig --title "MacSweep 0.2.0" --notes-file novedades.txt
-   ```
+Sin un certificado estable, `package-macos.sh` usa firma ad-hoc que cambia en cada compilación y macOS puede olvidar el permiso de Acceso total al disco. Para evitarlo, crea una sola vez un certificado autofirmado en **Acceso a Llaveros**:
 
-   O desde la web: **Releases > Draft a new release**, etiqueta `v0.2.0`, arrastra los tres archivos, deja marcado **Set as the latest release** y pulsa **Publish release**.
+1. Menú **Acceso a Llaveros › Asistente para Certificados › Crear un certificado…**
+2. Nombre: `MacSweep Local Dev` · Tipo de identidad: **Raíz autofirmada** · Tipo de certificado: **Firma de código**.
+3. Haz doble clic en el certificado, despliega **Confiar** y elige **Confiar siempre** en *Firma de código*.
+4. Comprueba que aparece con `security find-identity -v -p codesigning` y vuelve a ejecutar `sh scripts/package-macos.sh`.
 
-   Después, guarda en el repositorio el nuevo número de `packaging/VERSION`.
-4. En el otro Mac: **Actualizar > Buscar actualizaciones > Actualizar**.
+</details>
 
-La app solo instala lo que venga firmado con tu clave, sea más nuevo que lo que tiene y funcione en ese Mac. La versión anterior queda en la Papelera. Cualquier servidor web con HTTPS sirve en lugar de GitHub.
+---
 
-Sin `packaging/update.conf`, `package-macos.sh` funciona igual y la app indica que las actualizaciones no están configuradas. La versión sale de `packaging/VERSION`.
+## 📁 Estructura del proyecto
 
-Si macOS impide la sustitución, permite MacSweep en **Ajustes del Sistema > Privacidad y seguridad > Gestión de apps**. *El actualizador se ha probado en un Mac con Apple Silicon, con GitHub (desde la línea de órdenes) y con un servidor local (también el código Intel con Rosetta); falta probarlo en un Mac Intel con macOS 13.*
+```text
+.
+├── src/                # Código fuente en Blood (escáner, categorías, seguridad, UI y pruebas)
+├── native/             # Puente Objective-C hacia AppKit, Foundation, Security y APFS
+├── packaging/          # Icono, Info.plist y fuentes TTF empaquetadas
+├── scripts/            # Empaquetado universal para macOS
+├── docs/screenshots/   # Capturas de la interfaz
+├── install             # Instalador de una línea para macOS
+└── SPEC.md             # Especificación técnica y de seguridad
+```
 
-## Créditos y licencias
+---
 
-El escáner de disco y el árbol de tamaños adaptan código de [Leech](https://github.com/cyriltovena/leech), de Cyril Tovena (licencia MIT, en [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt)). La app está escrita en [Blood](https://blood-lang.org); las licencias de Blood se incluyen dentro de `MacSweep.app`.
+## 📄 Créditos y licencias
 
-MacSweep se ofrece tal cual, sin garantías. Revisa siempre lo que has marcado antes de moverlo y conserva copias de seguridad.
+- El escáner de disco y el árbol de tamaños adaptan código de [Leech](https://github.com/cyriltovena/leech) de Cyril Tovena (licencia MIT, ver [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt)).
+- Escrito en [Blood](https://blood-lang.org); sus licencias se empaquetan dentro de `MacSweep.app`.
+- Tipografías empaquetadas bajo licencia SIL Open Font License (OFL): **Alata**, **Instrument Sans** y **Source Code Pro**.
+
+> MacSweep se ofrece tal cual, sin garantías. Revisa siempre lo que marcas antes de moverlo y mantén copias de seguridad de tus archivos importantes.

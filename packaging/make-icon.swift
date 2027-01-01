@@ -1,14 +1,16 @@
-// Genera packaging/MacSweep.icns a partir de packaging/icon.svg.
+// Genera packaging/MacSweep.icns a partir de packaging/icon.png (o icon.svg si no existe).
 // Uso: swift packaging/make-icon.swift
 import AppKit
 
 let folder = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+let png = folder.appendingPathComponent("icon.png")
 let svg = folder.appendingPathComponent("icon.svg")
+let source = FileManager.default.fileExists(atPath: png.path) ? png : svg
 let icns = folder.appendingPathComponent("MacSweep.icns")
 let set = FileManager.default.temporaryDirectory.appendingPathComponent("MacSweep-\(UUID().uuidString).iconset")
 
-guard let image = NSImage(contentsOf: svg) else {
-    FileHandle.standardError.write("No se pudo leer icon.svg\n".data(using: .utf8)!)
+guard let image = NSImage(contentsOf: source) else {
+    FileHandle.standardError.write("No se pudo leer \(source.lastPathComponent)\n".data(using: .utf8)!)
     exit(1)
 }
 try FileManager.default.createDirectory(at: set, withIntermediateDirectories: true)
