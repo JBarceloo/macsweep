@@ -3,29 +3,68 @@
 #  1. Blood fija macOS 15 como mínimo; aquí se baja a 13 (último sistema de un iMac de 2017).
 #  2. La librería Metal precompilada de Blood UI puede dibujar texto e imágenes invisibles en Macs
 #     Intel con Radeon; se fuerza a compilar los shaders al arrancar. Adaptado de leech (MIT).
+#  3. El runtime de Blood llama a `os_sync_wait_on_address*` / `os_sync_wake_by_address*`
+#     (introducidas en macOS 14.4). En el enlazado Intel se añade `native/os_sync_compat.c`
+#     para usar las nativas en macOS 14.4+ y un respaldo POSIX en macOS 13–14.3.
 set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
 compiler=${MACSWEEP_CC:-/usr/bin/clang}
 args=()
+sysroot_args=()
 metal=""
+is_link=1
+has_out=0
+has_x64=0
+next_is_sysroot=0
 for a in "$@"; do
+    if [ "$next_is_sysroot" -eq 1 ]; then
+        sysroot_args+=("$a")
+        next_is_sysroot=0
+    fi
     case "$a" in
         *-apple-macosx15.0) a="${a%15.0}13.0" ;;
         */mac/metal_mac.m) metal="$a" ;;
     esac
+    case "$a" in
+        -c|-S|-E|-###|--version|-shared) is_link=0 ;;
+        -o|-o*) has_out=1 ;;
+        *x86_64-apple-macosx*) has_x64=1 ;;
+        -isysroot) sysroot_args+=("$a"); next_is_sysroot=1 ;;
+        -isysroot?*) sysroot_args+=("$a") ;;
+    esac
     args+=("$a")
 done
-[ -n "$metal" ] || exec "$compiler" "${args[@]}"
 
-guard='if (memcmp(digest, ui_metallib_source_hash, sizeof(digest)) == 0)'
-if ! grep -Fq "$guard" "$metal"; then
-    echo "No se encuentra la comprobación de la librería Metal precompilada en Blood UI" >&2
-    exit 1
+if [ -n "$metal" ]; then
+    guard='if (memcmp(digest, ui_metallib_source_hash, sizeof(digest)) == 0)'
+    if ! grep -Fq "$guard" "$metal"; then
+        echo "No se encuentra la comprobación de la librería Metal precompilada en Blood UI" >&2
+        exit 1
+    fi
+    scratch=$(mktemp -d)
+    trap 'rm -rf -- "$scratch"' EXIT
+    sed "s/$guard/if (0 \&\& memcmp(digest, ui_metallib_source_hash, sizeof(digest)) == 0)/" "$metal" > "$scratch/metal_mac.m"
+    # Superposición virtual: la caché de paquetes de Blood no se modifica.
+    printf '{"version":0,"use-external-names":false,"roots":[{"type":"file","name":"%s","external-contents":"%s"}]}\n' \
+        "$metal" "$scratch/metal_mac.m" > "$scratch/overlay.json"
+    [ -z "${MACSWEEP_CC_LOG:-}" ] || echo "metal sin precompilar" >> "$MACSWEEP_CC_LOG"
+    "$compiler" -ivfsoverlay "$scratch/overlay.json" "${args[@]}"
+    exit 0
 fi
-scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"' EXIT
-sed "s/$guard/if (0 \&\& memcmp(digest, ui_metallib_source_hash, sizeof(digest)) == 0)/" "$metal" > "$scratch/metal_mac.m"
-# Superposición virtual: la caché de paquetes de Blood no se modifica.
-printf '{"version":0,"use-external-names":false,"roots":[{"type":"file","name":"%s","external-contents":"%s"}]}\n' \
-    "$metal" "$scratch/metal_mac.m" > "$scratch/overlay.json"
-[ -z "${MACSWEEP_CC_LOG:-}" ] || echo "metal sin precompilar" >> "$MACSWEEP_CC_LOG"
-"$compiler" -ivfsoverlay "$scratch/overlay.json" "${args[@]}"
+
+if [ "$is_link" -eq 1 ] && [ "$has_out" -eq 1 ] && [ "$has_x64" -eq 1 ]; then
+    compat="$root/native/os_sync_compat.c"
+    if [ ! -f "$compat" ]; then
+        echo "Falta el puente de compatibilidad macOS 13: $compat" >&2
+        exit 1
+    fi
+    scratch=$(mktemp -d)
+    trap 'rm -rf -- "$scratch"' EXIT
+    "$compiler" -c -O2 -std=c11 --target=x86_64-apple-macosx13.0 "${sysroot_args[@]}" \
+        -o "$scratch/os_sync_compat.o" "$compat"
+    [ -z "${MACSWEEP_CC_LOG:-}" ] || echo "os_sync compat macOS 13" >> "$MACSWEEP_CC_LOG"
+    "$compiler" "${args[@]}" "$scratch/os_sync_compat.o"
+    exit 0
+fi
+
+exec "$compiler" "${args[@]}"

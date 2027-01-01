@@ -68,6 +68,15 @@ else
     BLOOD_CC="$ROOT/tools/clang-macsweep-intel" \
         blood build macsweep.main --release --target macos-x64 --lto full -o "$STAGE/x86_64"
     wait "$ARM_PID"
+    # Comprueba que el binario Intel sigue siendo compatible con macOS 13 (sin símbolos de macOS 14.4+).
+    if ! otool -l "$STAGE/x86_64" | grep -Eq '^[[:space:]]*minos 13\.0$'; then
+        echo "Error: el binario x86_64 no tiene minos 13.0." >&2
+        exit 1
+    fi
+    if nm -u "$STAGE/x86_64" | grep -Eq '^_os_sync_(wait_on|wake_by)_address'; then
+        echo "Error: el binario x86_64 importa símbolos os_sync_* de macOS 14.4+ y fallará en macOS 13." >&2
+        exit 1
+    fi
     lipo -create "$STAGE/arm64" "$STAGE/x86_64" -output "$BIN"
 fi
 
